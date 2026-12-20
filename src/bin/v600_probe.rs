@@ -92,7 +92,7 @@ USAGE:
     println!("\nConnected USB Epson devices (VID 0x{EPSON_VENDOR_ID:04X}):");
     match list_connected_epson_usb() {
         Ok(devs) if devs.is_empty() => {
-            println!("  0 Epson USB devices connected.");
+            println!("  0 Epson USB devices connected (macOS USB stack does not currently see VID 0x04B8 — wake scanner or replug cable).");
         }
         Ok(devs) => {
             for d in devs {

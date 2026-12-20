@@ -756,6 +756,34 @@ impl NusbBulkTransport {
             .next()
             .map(|c| c.configuration_value())
             .unwrap_or(1);
+        let claim_err_msg = |e: nusb::Error| -> ScanError {
+            let msg = format!("{e}");
+            if msg.contains("0xe00002c5") || msg.to_ascii_lowercase().contains("exclusive") {
+                ScanError::Usb(format!(
+                    "claim_interface(0): {msg} — quit Epson ScanSmart / Epson Scanner Monitor / Event Manager and try again"
+                ))
+            } else {
+                ScanError::Usb(format!("claim_interface(0): {msg}"))
+            }
+        };
+        let claim_with_retry = || -> Result<nusb::Interface, ScanError> {
+            let mut last_err = None;
+            for attempt in 0..5 {
+                match dev.claim_interface(0).wait() {
+                    Ok(i) => return Ok(i),
+                    Err(e)
+                        if format!("{e}").to_ascii_lowercase().contains("not found")
+                            && attempt < 4 =>
+                    {
+                        last_err = Some(e);
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                    }
+                    Err(e) => return Err(claim_err_msg(e)),
+                }
+            }
+            Err(claim_err_msg(last_err.unwrap()))
+        };
+
         if dev.active_configuration().is_err() {
             let _ = dev.set_configuration(default_cfg).wait();
             std::thread::sleep(std::time::Duration::from_millis(150));
@@ -764,31 +792,14 @@ impl NusbBulkTransport {
         let iface = match dev.claim_interface(0).wait() {
             Ok(i) => i,
             Err(first_err) if format!("{first_err}").to_ascii_lowercase().contains("not found") => {
-                // macOS can leave an IOUSBHostDevice unconfigured (missing interface@0) after
-                // a client exits abruptly; re-selecting Configuration 1 republishes it.
+                // macOS (especially behind chained USB 2.0 hubs) can leave an IOUSBHostDevice
+                // unconfigured after abrupt exit or sleep; re-selecting Configuration 1 and
+                // polling claim_interface(0) gives the hub time to republish IOUSBHostInterface@0.
                 let _ = dev.set_configuration(default_cfg).wait();
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                dev.claim_interface(0).wait().map_err(|e| {
-                    let msg = format!("{e}");
-                    if msg.contains("0xe00002c5") || msg.to_ascii_lowercase().contains("exclusive") {
-                        ScanError::Usb(format!(
-                            "claim_interface(0): {msg} — quit Epson ScanSmart / Epson Scanner Monitor / Event Manager and try again"
-                        ))
-                    } else {
-                        ScanError::Usb(format!("claim_interface(0): {msg}"))
-                    }
-                })?
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                claim_with_retry()?
             }
-            Err(e) => {
-                let msg = format!("{e}");
-                if msg.contains("0xe00002c5") || msg.to_ascii_lowercase().contains("exclusive") {
-                    return Err(ScanError::Usb(format!(
-                        "claim_interface(0): {msg} — quit Epson ScanSmart / Epson Scanner Monitor / Event Manager and try again"
-                    )));
-                } else {
-                    return Err(ScanError::Usb(format!("claim_interface(0): {msg}")));
-                }
-            }
+            Err(e) => return Err(claim_err_msg(e)),
         };
 
         let mut in_addr = None;

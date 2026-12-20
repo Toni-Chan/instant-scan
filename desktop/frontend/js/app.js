@@ -1542,11 +1542,22 @@
     }
   }
 
-  async function refreshScanners({ autoConnect = false, preferPhysical = false } = {}) {
+  async function refreshScanners({ autoConnect = false, preferPhysical = false, silent = false } = {}) {
     if (state.isConnecting || state.isScanning) return;
-    if (el.btnRefreshScanners) el.btnRefreshScanners.disabled = true;
+    if (!silent && el.btnRefreshScanners) el.btnRefreshScanners.disabled = true;
     try {
       const scanners = await invoke("list_scanners");
+      const prevSig = state.scanners.map((s) => `${s.id}:${s.available ? 1 : 0}`).join("|");
+      const nextSig = scanners.map((s) => `${s.id}:${s.available ? 1 : 0}`).join("|");
+      const changed = prevSig !== nextSig;
+      const physicalReady = scanners.filter((s) => s.available && s.id.startsWith("epson:"));
+      const firstPhysical = physicalReady[0] || null;
+      const firstReady = firstPhysical || scanners.find((s) => s.available);
+
+      if (silent && !changed && !(preferPhysical && firstPhysical && state.caps?.id !== firstPhysical.id)) {
+        return;
+      }
+
       state.scanners = scanners;
       const prevSelected = el.scannerSelect.value;
 
@@ -1557,9 +1568,6 @@
         opt.textContent = s.available ? s.name : `${s.name} (offline)`;
         el.scannerSelect.appendChild(opt);
       }
-
-      const firstPhysical = scanners.find((s) => s.available && s.id.startsWith("epson:"));
-      const firstReady = firstPhysical || scanners.find((s) => s.available);
 
       if (autoConnect && firstReady) {
         el.scannerSelect.value = firstReady.id;
@@ -1579,17 +1587,32 @@
         el.scannerSelect.value = firstReady.id;
       }
 
-      const readyCount = scanners.filter((s) => s.available).length;
-      if (preferPhysical) {
-        setStatus(`Found ${readyCount} available scanner(s)`);
+      if (!silent && preferPhysical) {
+        if (physicalReady.length === 0) {
+          setStatus("No USB Epson scanner seen by macOS — press a scanner button to wake or replug USB cable");
+        } else {
+          setStatus(`Found ${physicalReady.length} USB Epson scanner(s)`);
+        }
       }
     } catch (err) {
-      setStatus(`Scanner scan failed: ${err}`);
+      if (!silent) {
+        setStatus(`Scanner scan failed: ${err}`);
+      }
     } finally {
-      if (el.btnRefreshScanners && !state.isConnecting && !state.isScanning) {
+      if (!silent && el.btnRefreshScanners && !state.isConnecting && !state.isScanning) {
         el.btnRefreshScanners.disabled = false;
       }
     }
+  }
+
+  let usbWatchTimer = null;
+  function startUsbHotplugWatcher() {
+    if (usbWatchTimer) return;
+    usbWatchTimer = setInterval(() => {
+      if (state.isConnecting || state.isScanning) return;
+      if (state.caps && state.caps.id.startsWith("epson:")) return;
+      refreshScanners({ preferPhysical: true, silent: true });
+    }, 3000);
   }
 
   async function init() {
@@ -1618,6 +1641,7 @@
       state.settingsLoaded = true;
       renderGallery();
       await refreshScanners({ autoConnect: true });
+      startUsbHotplugWatcher();
     } catch (err) {
       setStatus(`Init error: ${err}`);
     }
