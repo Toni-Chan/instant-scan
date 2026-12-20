@@ -5,12 +5,12 @@ use std::time::Instant;
 
 use instant_scan_core::scanner::virtual_bed::VirtualFlatbedScanner;
 use instant_scan_core::{
-    apply_color_adjustments, detect_frames, discover_scanners, estimate_fine_scan, open_scanner,
-    plan_fine_scans_for_mode, preview_frame_upright_adjusted, rectify_frame_cancellable,
-    save_scan_image, BackendKind, BackgroundMode, BitDepth, ColorAdjustments, DetectOptions,
-    DetectedBackground, DetectedFrame, ExportFormat, ExportOptions, FineScanEstimate,
-    FlatbedScanner, RectifyOptions, ScanError, ScanImage, ScanPassMode, ScanProgress, ScanRequest,
-    ScannerCapabilities, ScannerDescriptor,
+    align_frame_to_inner_window, apply_color_adjustments, detect_frames, discover_scanners,
+    estimate_fine_scan, open_scanner, plan_fine_scans_for_mode, preview_frame_upright_adjusted,
+    rectify_frame_cancellable, save_scan_image, BackendKind, BackgroundMode, BitDepth,
+    ColorAdjustments, DetectOptions, DetectedBackground, DetectedFrame, ExportFormat,
+    ExportOptions, FineScanEstimate, FlatbedScanner, RectifyOptions, ScanError, ScanImage,
+    ScanPassMode, ScanProgress, ScanRequest, ScannerCapabilities, ScannerDescriptor,
 };
 use serde::Serialize;
 use tauri::{Emitter, Manager};
@@ -395,6 +395,20 @@ fn preview_frame(
 }
 
 #[tauri::command]
+fn auto_level_frame(
+    mut frame: DetectedFrame,
+    state: tauri::State<'_, SharedAppState>,
+) -> Result<DetectedFrame, String> {
+    let guard = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
+    let prescan = guard
+        .prescan
+        .as_ref()
+        .ok_or_else(|| "no prescan available".to_string())?;
+    align_frame_to_inner_window(prescan, &mut frame, 5.0, 5.0);
+    Ok(frame)
+}
+
+#[tauri::command]
 fn pick_output_dir(state: tauri::State<'_, SharedAppState>) -> Result<Option<String>, String> {
     let chosen = rfd::FileDialog::new()
         .set_title("Choose folder for saved instant scans")
@@ -687,6 +701,7 @@ pub fn run() {
             run_prescan,
             redetect_frames,
             preview_frame,
+            auto_level_frame,
             pick_output_dir,
             fine_scan_and_save,
         ])

@@ -124,6 +124,7 @@
     btnRotCcw: document.getElementById("btn-rot-ccw"),
     btnRotCw: document.getElementById("btn-rot-cw"),
     btnRot180: document.getElementById("btn-rot-180"),
+    btnAutoLevel: document.getElementById("btn-auto-level"),
     inpRot: document.getElementById("inp-rot"),
     rotValue: document.getElementById("rot-value"),
     inpW: document.getElementById("inp-w"),
@@ -1506,6 +1507,23 @@
   el.btnRotCcw.addEventListener("click", () => rotateSelected(-90));
   el.btnRotCw.addEventListener("click", () => rotateSelected(90));
   el.btnRot180.addEventListener("click", () => rotateSelected(180));
+  el.btnAutoLevel.addEventListener("click", async () => {
+    const f = selectedFrame();
+    if (!f || !state.prescan) return;
+    try {
+      const aligned = await invoke("auto_level_frame", { frame: f });
+      f.center_x_mm = aligned.center_x_mm;
+      f.center_y_mm = aligned.center_y_mm;
+      f.rotation_deg = aligned.rotation_deg;
+      state.savedByFrameId.delete(f.id);
+      renderUI();
+      schedulePreview(f, 0, true);
+      setStatus(`Auto-leveled ${f.label} to ${f.rotation_deg.toFixed(2)}°`);
+      notifyUserActivity();
+    } catch (err) {
+      setStatus(`Auto-level failed: ${err}`);
+    }
+  });
 
   el.inpRot.addEventListener("input", () => {
     const f = selectedFrame();

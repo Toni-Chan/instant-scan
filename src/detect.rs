@@ -315,6 +315,9 @@ pub fn detect_frames(prescan: &ScanImage, opts: &DetectOptions) -> DetectionResu
     for (i, frame) in kept.iter_mut().enumerate() {
         frame.id = format!("frame_{:02}", i + 1);
         frame.label = format!("{} #{}", short_format_label(frame.format), i + 1);
+        if frame.format != InstantFormat::Custom {
+            crate::rectify::align_frame_to_inner_window(prescan, frame, 4.5, 4.0);
+        }
     }
 
     DetectionResult {

@@ -155,10 +155,449 @@ pub fn preview_frame_upright_adjusted(
     rectified.encode_png_data_url(max_dim)
 }
 
-/// Sub-pixel edge refinement along the 4 sides of the projected frame within `±search_mm`.
-/// Adjusts center and angle cautiously (clamped to `±1.5 mm` and `±1.5°`) so low-contrast
-/// white-on-white edges never diverge.
+#[derive(Debug, Clone, Copy)]
+struct SideFit {
+    offset_mm: f64,
+    slope_mm: f64,
+    strength: f64,
+    inliers: usize,
+}
+
+#[inline]
+fn rgb_dist_f32(a: [f32; 3], b: [f32; 3]) -> f64 {
+    let dr = (a[0] - b[0]) as f64;
+    let dg = (a[1] - b[1]) as f64;
+    let db = (a[2] - b[2]) as f64;
+    (dr * dr + dg * dg + db * db).sqrt()
+}
+
+fn median_f32_slice(vals: &mut [f32]) -> f32 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    let mid = vals.len() / 2;
+    let (_, &mut m, _) =
+        vals.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    m
+}
+
+fn sample_frame_border_median(
+    img: &ScanImage,
+    frame: &DetectedFrame,
+    hw: f64,
+    hh: f64,
+    b_side: f64,
+    b_top: f64,
+    b_bot: f64,
+) -> [f32; 3] {
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+    let mut push_sample = |lx: f64, ly: f64| {
+        let (bx, by) = frame.local_to_bed_mm(lx, ly);
+        let (px, py) = img.mm_to_px(bx, by);
+        if let Some(rgb) = img.sample_rgb_f32_bilinear(px, py) {
+            rs.push(rgb[0]);
+            gs.push(rgb[1]);
+            bs.push(rgb[2]);
+        }
+    };
+
+    // Left and right side margins (middle region).
+    for side in [-1.0, 1.0] {
+        let lx = side * (hw - b_side * 0.45);
+        for i in 0..10 {
+            let t = i as f64 / 9.0;
+            let ly = (-hh * 0.45) + t * (hh * 0.90);
+            push_sample(lx, ly);
+        }
+    }
+    // Top margin.
+    let top_y = -hh + b_top * 0.45;
+    for i in 0..10 {
+        let t = i as f64 / 9.0;
+        let lx = (-hw * 0.55) + t * (hw * 1.10);
+        push_sample(lx, top_y);
+    }
+    // Bottom chin.
+    let bot_y = hh - b_bot * 0.5;
+    for i in 0..12 {
+        let t = i as f64 / 11.0;
+        let lx = (-hw * 0.55) + t * (hw * 1.10);
+        push_sample(lx, bot_y);
+    }
+
+    if rs.is_empty() {
+        return [240.0, 240.0, 240.0];
+    }
+    [
+        median_f32_slice(&mut rs),
+        median_f32_slice(&mut gs),
+        median_f32_slice(&mut bs),
+    ]
+}
+
+/// Align `frame` directly to the 4 edges of the developed inner photograph window.
+/// Returns `true` if at least one iteration found valid inner picture edges and updated `frame`.
+pub fn align_frame_to_inner_window(
+    img: &ScanImage,
+    frame: &mut DetectedFrame,
+    search_mm: f64,
+    max_angle_deg: f64,
+) -> bool {
+    let Some(spec) = frame.format.spec() else {
+        return false;
+    };
+    let sx = frame.width_mm / spec.outer_w_mm;
+    let sy = frame.height_mm / spec.outer_h_mm;
+    let hw = frame.width_mm * 0.5;
+    let hh = frame.height_mm * 0.5;
+    let b_side = spec.border_side_mm * sx;
+    let b_top = spec.border_top_mm * sy;
+    let b_bot = spec.border_bottom_mm * sy;
+
+    let x_left = -hw + b_side;
+    let x_right = hw - b_side;
+    let y_top = -hh + b_top;
+    let y_bot = hh - b_bot;
+    let inner_w = x_right - x_left;
+    let inner_h = y_bot - y_top;
+    if inner_w < 15.0 || inner_h < 15.0 {
+        return false;
+    }
+
+    let orig_angle = frame.rotation_deg;
+    let orig_cx = frame.center_x_mm;
+    let orig_cy = frame.center_y_mm;
+    let mut cum_angle = 0.0f64;
+    let mut cum_lx = 0.0f64;
+    let mut cum_ly = 0.0f64;
+    let max_shift = (search_mm * 0.75).max(0.5);
+    let mut updated = false;
+
+    let mx = (inner_w * 0.14).clamp(4.0, 9.0);
+    let my = (inner_h * 0.14).clamp(4.0, 9.0);
+    let span_x = (inner_w - 2.0 * mx).max(10.0);
+    let span_y = (inner_h - 2.0 * my).max(10.0);
+
+    for iter in 0..2 {
+        let iter_search = if iter == 0 {
+            search_mm
+        } else {
+            (search_mm * 0.45).max(1.2)
+        };
+        let step_mm = if img.dpi >= 220.0 { 0.12 } else { 0.22 };
+        let inlier_tol = if img.dpi >= 220.0 { 0.25 } else { 0.45 };
+        let border_rgb = sample_frame_border_median(img, frame, hw, hh, b_side, b_top, b_bot);
+
+        let top = measure_inner_side(
+            img,
+            frame,
+            (x_left + mx, y_top),
+            (x_right - mx, y_top),
+            (0.0, -1.0),
+            span_x,
+            border_rgb,
+            iter_search,
+            step_mm,
+            inlier_tol,
+        );
+        let bot = measure_inner_side(
+            img,
+            frame,
+            (x_left + mx, y_bot),
+            (x_right - mx, y_bot),
+            (0.0, 1.0),
+            span_x,
+            border_rgb,
+            iter_search,
+            step_mm,
+            inlier_tol,
+        );
+        let left = measure_inner_side(
+            img,
+            frame,
+            (x_left, y_top + my),
+            (x_left, y_bot - my),
+            (-1.0, 0.0),
+            span_y,
+            border_rgb,
+            iter_search,
+            step_mm,
+            inlier_tol,
+        );
+        let right = measure_inner_side(
+            img,
+            frame,
+            (x_right, y_top + my),
+            (x_right, y_bot - my),
+            (1.0, 0.0),
+            span_y,
+            border_rgb,
+            iter_search,
+            step_mm,
+            inlier_tol,
+        );
+
+        let mut angle_entries: Vec<(f64, f64)> = Vec::with_capacity(4);
+        if let Some(f) = top {
+            angle_entries.push(((-f.slope_mm / span_x).atan().to_degrees(), f.inliers as f64 * f.strength));
+        }
+        if let Some(f) = bot {
+            angle_entries.push(((f.slope_mm / span_x).atan().to_degrees(), f.inliers as f64 * f.strength));
+        }
+        if let Some(f) = left {
+            angle_entries.push(((f.slope_mm / span_y).atan().to_degrees(), f.inliers as f64 * f.strength));
+        }
+        if let Some(f) = right {
+            angle_entries.push(((-f.slope_mm / span_y).atan().to_degrees(), f.inliers as f64 * f.strength));
+        }
+
+        let mut d_lx = 0.0f64;
+        let mut d_ly = 0.0f64;
+        if let (Some(t), Some(b)) = (top, bot) {
+            d_ly = (b.offset_mm - t.offset_mm) * 0.5;
+        }
+        if let (Some(l), Some(r)) = (left, right) {
+            d_lx = (r.offset_mm - l.offset_mm) * 0.5;
+        }
+
+        if angle_entries.is_empty() && d_lx == 0.0 && d_ly == 0.0 {
+            break;
+        }
+
+        let iter_limit = (iter_search * 0.65).max(0.4);
+        d_lx = d_lx.clamp(-iter_limit, iter_limit);
+        d_ly = d_ly.clamp(-iter_limit, iter_limit);
+        let new_cum_lx = (cum_lx + d_lx).clamp(-max_shift, max_shift);
+        let new_cum_ly = (cum_ly + d_ly).clamp(-max_shift, max_shift);
+        cum_lx = new_cum_lx;
+        cum_ly = new_cum_ly;
+
+        let delta_deg = if angle_entries.len() >= 3 {
+            let mut vals: Vec<f64> = angle_entries.iter().map(|(a, _)| *a).collect();
+            vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            if vals.len() == 4 {
+                0.5 * (vals[1] + vals[2])
+            } else {
+                vals[1]
+            }
+        } else if !angle_entries.is_empty() {
+            let wsum: f64 = angle_entries.iter().map(|(_, w)| *w).sum();
+            if wsum > 1e-9 {
+                angle_entries.iter().map(|(a, w)| a * w).sum::<f64>() / wsum
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        cum_angle = (cum_angle + delta_deg).clamp(-max_angle_deg, max_angle_deg);
+
+        let orig_rad = orig_angle.to_radians();
+        let (sin_o, cos_o) = orig_rad.sin_cos();
+        frame.center_x_mm = orig_cx + cum_lx * cos_o - cum_ly * sin_o;
+        frame.center_y_mm = orig_cy + cum_lx * sin_o + cum_ly * cos_o;
+        frame.rotation_deg = crate::detect::normalize_angle_deg(orig_angle + cum_angle);
+        updated = true;
+    }
+
+    updated
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_inner_side(
+    img: &ScanImage,
+    frame: &DetectedFrame,
+    s0: (f64, f64),
+    s1: (f64, f64),
+    normal: (f64, f64),
+    span: f64,
+    border_rgb: [f32; 3],
+    search_mm: f64,
+    step_mm: f64,
+    inlier_tol: f64,
+) -> Option<SideFit> {
+    let n_pts = 36usize;
+    let half_steps = (search_mm / step_mm).round() as i32;
+    if half_steps < 2 {
+        return None;
+    }
+    let ppm = img.px_per_mm();
+    let g_half = (0.35f64).max(1.1 / ppm);
+    let border_probe = (1.1f64).max(2.0 / ppm);
+    let photo_probe = (1.0f64).max(1.8 / ppm);
+
+    let sample_count = (half_steps * 2 + 1) as usize;
+    let mut scores = vec![0.0f64; sample_count];
+    let mut pts: Vec<(f64, f64, f64)> = Vec::with_capacity(n_pts);
+
+    for i in 0..n_pts {
+        let t = i as f64 / (n_pts - 1) as f64;
+        let lx = s0.0 + t * (s1.0 - s0.0);
+        let ly = s0.1 + t * (s1.1 - s0.1);
+
+        let mut best_score = 0.0f64;
+        let mut best_grad = 0.0f64;
+        let mut best_border_err = f64::INFINITY;
+        let mut best_k_idx = 0usize;
+        let mut found = false;
+
+        for k in -half_steps..=half_steps {
+            let k_idx = (k + half_steps) as usize;
+            let d = k as f64 * step_mm;
+
+            let (ix, iy) = frame.local_to_bed_mm(lx + normal.0 * (d - g_half), ly + normal.1 * (d - g_half));
+            let (ox, oy) = frame.local_to_bed_mm(lx + normal.0 * (d + g_half), ly + normal.1 * (d + g_half));
+            let (bx, by) = frame.local_to_bed_mm(lx + normal.0 * (d + border_probe), ly + normal.1 * (d + border_probe));
+            let (px, py) = frame.local_to_bed_mm(lx + normal.0 * (d - photo_probe), ly + normal.1 * (d - photo_probe));
+
+            let (ipx, ipy) = img.mm_to_px(ix, iy);
+            let (opx, opy) = img.mm_to_px(ox, oy);
+            let (bpx, bpy) = img.mm_to_px(bx, by);
+            let (ppx, ppy) = img.mm_to_px(px, py);
+
+            if let (Some(p_in), Some(p_out), Some(p_border), Some(p_photo)) = (
+                img.sample_rgb_f32_bilinear(ipx, ipy),
+                img.sample_rgb_f32_bilinear(opx, opy),
+                img.sample_rgb_f32_bilinear(bpx, bpy),
+                img.sample_rgb_f32_bilinear(ppx, ppy),
+            ) {
+                let grad = rgb_dist_f32(p_in, p_out);
+                let border_err = rgb_dist_f32(p_border, border_rgb);
+                let photo_diff = rgb_dist_f32(p_photo, border_rgb);
+                let border_w = 1.0 / (1.0 + (border_err / 28.0).powi(2));
+                let score = (grad + 0.35 * photo_diff) * border_w;
+                scores[k_idx] = score;
+                if !found || score > best_score {
+                    best_score = score;
+                    best_grad = grad;
+                    best_border_err = border_err;
+                    best_k_idx = k_idx;
+                    found = true;
+                }
+            } else {
+                scores[k_idx] = 0.0;
+            }
+        }
+
+        if !found || best_grad < 12.0 || best_border_err > 55.0 {
+            continue;
+        }
+
+        let mut d = (best_k_idx as i32 - half_steps) as f64 * step_mm;
+        if best_k_idx > 0 && best_k_idx + 1 < sample_count {
+            let s_prev = scores[best_k_idx - 1];
+            let s_curr = scores[best_k_idx];
+            let s_next = scores[best_k_idx + 1];
+            let denom = s_prev - 2.0 * s_curr + s_next;
+            if denom < -1e-6 {
+                let delta_step = (0.5 * (s_prev - s_next) / denom).clamp(-0.5, 0.5);
+                d += delta_step * step_mm;
+            }
+        }
+        pts.push((t, d, best_grad));
+    }
+
+    if pts.len() < 10 {
+        return None;
+    }
+
+    // Deterministic 2D line RANSAC: d(t) = a + b * (t - 0.5)
+    let mut best_inliers: Vec<usize> = Vec::new();
+    let mut best_sse = f64::INFINITY;
+    let m = pts.len();
+    for i in 0..m {
+        let (ti, di, _) = pts[i];
+        for j in (i + 1)..m {
+            let (tj, dj, _) = pts[j];
+            let dt = tj - ti;
+            if dt.abs() < 0.30 {
+                continue;
+            }
+            let b = (dj - di) / dt;
+            if (b / span).abs() > 0.145 {
+                continue;
+            }
+            let a = di - b * (ti - 0.5);
+
+            let mut inliers = Vec::with_capacity(m);
+            let mut sse = 0.0f64;
+            for (idx, &(tk, dk, _)) in pts.iter().enumerate() {
+                let res = dk - (a + b * (tk - 0.5));
+                if res.abs() <= inlier_tol {
+                    inliers.push(idx);
+                    sse += res * res;
+                }
+            }
+            if inliers.len() > best_inliers.len()
+                || (inliers.len() == best_inliers.len() && sse < best_sse)
+            {
+                best_inliers = inliers;
+                best_sse = sse;
+            }
+        }
+    }
+
+    if best_inliers.len() < 10 {
+        return None;
+    }
+
+    // Re-fit OLS on inliers.
+    let mut sum_x = 0.0;
+    let mut sum_y = 0.0;
+    let mut sum_xx = 0.0;
+    let mut sum_xy = 0.0;
+    let mut sum_grad = 0.0;
+    for &idx in &best_inliers {
+        let (t, d, g) = pts[idx];
+        let x = t - 0.5;
+        sum_x += x;
+        sum_y += d;
+        sum_xx += x * x;
+        sum_xy += x * d;
+        sum_grad += g;
+    }
+    let n = best_inliers.len() as f64;
+    let denom = n * sum_xx - sum_x * sum_x;
+    if denom.abs() <= 1e-9 {
+        return None;
+    }
+    let slope_mm = (n * sum_xy - sum_x * sum_y) / denom;
+    let offset_mm = (sum_y - slope_mm * sum_x) / n;
+
+    let mut sse = 0.0f64;
+    for &idx in &best_inliers {
+        let (t, d, _) = pts[idx];
+        let res = d - (offset_mm + slope_mm * (t - 0.5));
+        sse += res * res;
+    }
+    let rmse = (sse / n).sqrt();
+    if rmse > inlier_tol * 1.1 {
+        return None;
+    }
+
+    Some(SideFit {
+        offset_mm,
+        slope_mm,
+        strength: sum_grad / n,
+        inliers: best_inliers.len(),
+    })
+}
+
+/// Sub-pixel edge refinement preferring the developed inner photograph window and falling back
+/// to the 4 outer paper edges when no standard instant format window is available.
 fn refine_frame_edges(img: &ScanImage, frame: &mut DetectedFrame, search_mm: f64) {
+    if align_frame_to_inner_window(img, frame, search_mm.max(2.5), 2.5) {
+        return;
+    }
+    refine_outer_edges(img, frame, search_mm);
+}
+
+/// Outer-edge fallback refinement along the 4 sides of the projected frame within `±search_mm`.
+/// Adjusts center and angle cautiously (clamped to `±1.5 mm` and `±1.5°`).
+fn refine_outer_edges(img: &ScanImage, frame: &mut DetectedFrame, search_mm: f64) {
     let hw = frame.width_mm * 0.5;
     let hh = frame.height_mm * 0.5;
 
@@ -175,16 +614,16 @@ fn refine_frame_edges(img: &ScanImage, frame: &mut DetectedFrame, search_mm: f64
         if t_str > 14.0 && b_str > 14.0 {
             d_ly = (b_off - t_off) * 0.5;
             let span = (frame.width_mm - 12.0).max(10.0);
-            angle_deltas.push((t_slope / span).atan().to_degrees());
-            angle_deltas.push((-b_slope / span).atan().to_degrees());
+            angle_deltas.push((-t_slope / span).atan().to_degrees());
+            angle_deltas.push((b_slope / span).atan().to_degrees());
         }
     }
     if let (Some((l_off, l_slope, l_str)), Some((r_off, r_slope, r_str))) = (left, right) {
         if l_str > 14.0 && r_str > 14.0 {
             d_lx = (r_off - l_off) * 0.5;
             let span = (frame.height_mm - 12.0).max(10.0);
-            angle_deltas.push((-l_slope / span).atan().to_degrees());
-            angle_deltas.push((r_slope / span).atan().to_degrees());
+            angle_deltas.push((l_slope / span).atan().to_degrees());
+            angle_deltas.push((-r_slope / span).atan().to_degrees());
         }
     }
 
@@ -345,4 +784,123 @@ fn sample_catmull_rom(img: &ScanImage, x: f64, y: f64) -> [f64; 3] {
         acc[2] += row_acc[2] * w;
     }
     acc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::InstantFormat;
+    use crate::scanner::virtual_bed::{
+        preset_ground_truth, VirtualBedPreset, VirtualFlatbedScanner,
+    };
+    use crate::scanner::FlatbedScanner;
+
+    #[test]
+    fn inner_window_alignment_levels_tilted_and_shifted_polaroid() {
+        let mut scanner = VirtualFlatbedScanner::from_preset(VirtualBedPreset::DarkMixed);
+        let prescan = scanner.prescan(100).unwrap();
+        let truth = preset_ground_truth(VirtualBedPreset::DarkMixed)
+            .into_iter()
+            .find(|p| p.format == InstantFormat::Polaroid600)
+            .unwrap();
+        let spec = truth.format.spec().unwrap();
+
+        let mut frame = DetectedFrame {
+            id: "f1".into(),
+            label: "Polaroid".into(),
+            format: truth.format,
+            center_x_mm: truth.center_x_mm + 1.6,
+            center_y_mm: truth.center_y_mm - 1.3,
+            width_mm: spec.outer_w_mm,
+            height_mm: spec.outer_h_mm,
+            rotation_deg: truth.rotation_deg + 2.3,
+            trim_mm: 0.0,
+            enabled: true,
+            confidence: 1.0,
+            chin_confidence: 1.0,
+        };
+
+        assert!(align_frame_to_inner_window(&prescan, &mut frame, 4.5, 4.0));
+        let angle_err = (frame.rotation_deg - truth.rotation_deg).abs();
+        let center_err = (frame.center_x_mm - truth.center_x_mm)
+            .hypot(frame.center_y_mm - truth.center_y_mm);
+        assert!(
+            angle_err < 0.25,
+            "expected angle err < 0.25°, got {angle_err:.3}° (aligned={:.3}°, truth={:.3}°)",
+            frame.rotation_deg,
+            truth.rotation_deg
+        );
+        assert!(
+            center_err < 0.5,
+            "expected center err < 0.5 mm, got {center_err:.3} mm"
+        );
+    }
+
+    #[test]
+    fn inner_window_alignment_locks_onto_inner_photo_over_skewed_outer_border() {
+        let dpi = 150.0;
+        let ppm = dpi / MM_PER_INCH;
+        let w = (130.0 * ppm).round() as u32;
+        let h = (145.0 * ppm).round() as u32;
+        let cx = 65.0;
+        let cy = 72.5;
+        let spec = InstantFormat::Polaroid600.spec().unwrap();
+        let hw = spec.outer_w_mm * 0.5;
+        let hh = spec.outer_h_mm * 0.5;
+        let x_left = -hw + spec.border_side_mm;
+        let x_right = hw - spec.border_side_mm;
+        let y_top = -hh + spec.border_top_mm;
+        let y_bot = hh - spec.border_bottom_mm;
+        let outer_rad = (2.2f64).to_radians();
+        let (sin_o, cos_o) = outer_rad.sin_cos();
+
+        let mut buf = vec![28u8; w as usize * h as usize * 3];
+        for py in 0..h {
+            let by = (py as f64 + 0.5) / ppm;
+            for px in 0..w {
+                let bx = (px as f64 + 0.5) / ppm;
+                let dx = bx - cx;
+                let dy = by - cy;
+                // Outer paper border rotated +2.2° CW.
+                let ox = dx * cos_o + dy * sin_o;
+                let oy = -dx * sin_o + dy * cos_o;
+                let in_outer = ox.abs() <= hw && oy.abs() <= hh;
+                // Inner developed photo perfectly level at 0.0°.
+                let in_inner = dx >= x_left && dx <= x_right && dy >= y_top && dy <= y_bot;
+                let idx = (py as usize * w as usize + px as usize) * 3;
+                if in_inner {
+                    buf[idx] = 35;
+                    buf[idx + 1] = 65;
+                    buf[idx + 2] = 120;
+                } else if in_outer {
+                    buf[idx] = 244;
+                    buf[idx + 1] = 242;
+                    buf[idx + 2] = 236;
+                }
+            }
+        }
+
+        let img = ScanImage::new_rgb8(w, h, dpi, (0.0, 0.0), buf);
+        let mut frame = DetectedFrame {
+            id: "skewed".into(),
+            label: "Skewed Border".into(),
+            format: InstantFormat::Polaroid600,
+            center_x_mm: cx,
+            center_y_mm: cy,
+            width_mm: spec.outer_w_mm,
+            height_mm: spec.outer_h_mm,
+            rotation_deg: 2.2,
+            trim_mm: 0.0,
+            enabled: true,
+            confidence: 1.0,
+            chin_confidence: 1.0,
+        };
+
+        assert!(align_frame_to_inner_window(&img, &mut frame, 4.5, 4.0));
+        assert!(
+            frame.rotation_deg.abs() < 0.20,
+            "expected inner photo rotation near 0.0°, got {:.3}°",
+            frame.rotation_deg
+        );
+    }
 }
