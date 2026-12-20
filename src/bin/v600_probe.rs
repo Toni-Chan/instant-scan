@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use instant_scan_core::scanner::epson_interpreter::{
-    discover_installed_bundles, list_connected_epson_usb, models_root_dir, EpsonInterpreterScanner,
-    InterpreterBundle,
+    discover_installed_epson_models, list_connected_epson_usb, models_root_dir,
+    EpsonInterpreterScanner, InterpreterBundle, EPSON_VENDOR_ID,
 };
 use instant_scan_core::FlatbedScanner;
 
@@ -29,10 +29,10 @@ fn main() -> ExitCode {
             "-h" | "--help" => {
                 println!(
                     "\
-v600-probe — inspect macOS Epson Interpreter bundles & USB scanners
+v600-probe — inspect macOS Epson Scan 2 models, Interpreter bundles & USB scanners
 
 USAGE:
-    v600-probe [--model ES00A1] [--identify] [--prescan <out.png>]"
+    v600-probe [--model ES00A1|ES0282|...] [--identify] [--prescan <out.png>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -44,36 +44,52 @@ USAGE:
     }
 
     println!("Epson Scan 2 models dir: {}", models_root_dir().display());
-    let bundles = discover_installed_bundles();
-    if bundles.is_empty() {
-        println!("No Epson Interpreter *.bundle packages found.");
+    let models = discover_installed_epson_models();
+    if models.is_empty() {
+        println!("No Epson Scan 2 ES* model directories found.");
     } else {
-        println!("Installed Epson Interpreter bundles ({}):", bundles.len());
-        for b in &bundles {
-            let probe = InterpreterBundle::probe(&b.bundle_path);
-            println!(
-                "  - {} ({})\n      bundle: {}\n      loaded={} symbols_ok={}{}",
-                b.model_id,
-                b.name,
-                b.bundle_path.display(),
-                probe.loaded,
-                probe.symbols_ok,
-                if probe.missing_symbols.is_empty() {
-                    String::new()
-                } else {
-                    format!(" err={:?}", probe.missing_symbols)
-                }
+        println!("Installed Epson Scan 2 models ({}):", models.len());
+        for m in &models {
+            let pid_str = m
+                .product_id
+                .map(|p| format!("{EPSON_VENDOR_ID:04X}:{p:04X}"))
+                .unwrap_or_else(|| "unknown".to_string());
+            let proto_str = format!(
+                "cmd_type={} protocol={}",
+                m.command_type
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".to_string()),
+                m.protocol
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".to_string())
             );
-            if let Some(fw) = &b.firmware_path {
+            println!("  - {} ({}) [{}] {}", m.model_id, m.name, pid_str, proto_str);
+            if let Some(bundle_path) = &m.bundle_path {
+                let probe = InterpreterBundle::probe(bundle_path);
+                println!(
+                    "      interpreter: {} (loaded={} symbols_ok={}{})",
+                    bundle_path.display(),
+                    probe.loaded,
+                    probe.symbols_ok,
+                    if probe.missing_symbols.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" err={:?}", probe.missing_symbols)
+                    }
+                );
+            } else {
+                println!("      interpreter: none (direct protocol / ESC/I-2)");
+            }
+            if let Some(fw) = &m.firmware_path {
                 println!("      firmware: {}", fw.display());
             }
-            if let Some(icc) = &b.icc_path {
+            if let Some(icc) = &m.icc_path {
                 println!("      icc: {}", icc.display());
             }
         }
     }
 
-    println!("\nConnected USB Epson devices (VID 0x04B8):");
+    println!("\nConnected USB Epson devices (VID 0x{EPSON_VENDOR_ID:04X}):");
     match list_connected_epson_usb() {
         Ok(devs) if devs.is_empty() => {
             println!("  0 Epson USB devices connected.");

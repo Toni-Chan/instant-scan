@@ -82,20 +82,56 @@ pub const KNOWN_EPSON_MODELS: &[EpsonModelSpec] = &[
     },
     EpsonModelSpec {
         model_id: "ES00DD",
-        product_id: 0x0151,
-        name: "EPSON Perfection V800 / V850 Photo",
+        product_id: 0x014A,
+        name: "EPSON Perfection V37 / V370 Photo",
         bundle_name: "Interpreter DD.bundle",
         icc_name: None,
         bed_width_mm: 215.9,
         bed_height_mm: 297.18,
         supported_dpis: &[75, 100, 150, 300, 600, 1200, 2400, 3200],
     },
+    EpsonModelSpec {
+        model_id: "ES00EB",
+        product_id: 0x013D,
+        name: "EPSON Perfection V39",
+        bundle_name: "Interpreter EB.bundle",
+        icc_name: None,
+        bed_width_mm: 215.9,
+        bed_height_mm: 297.18,
+        supported_dpis: &[75, 100, 150, 300, 600, 1200, 2400, 4800],
+    },
+    EpsonModelSpec {
+        model_id: "ES0282",
+        product_id: 0x013F,
+        name: "EPSON Perfection V39 II",
+        bundle_name: "Interpreter 0282.bundle",
+        icc_name: None,
+        bed_width_mm: 215.9,
+        bed_height_mm: 297.18,
+        supported_dpis: &[75, 100, 150, 300, 600, 1200, 2400, 4800],
+    },
 ];
+
+/// Installed Epson Scan 2 model directory (with or without an `Interpreter *.bundle`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstalledEpsonModel {
+    pub model_id: String,
+    pub name: String,
+    pub product_id: Option<u16>,
+    pub command_type: Option<i64>,
+    pub protocol: Option<i64>,
+    pub interpreter_name: Option<String>,
+    pub bundle_path: Option<PathBuf>,
+    pub firmware_path: Option<PathBuf>,
+    pub icc_path: Option<PathBuf>,
+    pub plist_path: Option<PathBuf>,
+}
 
 /// Installed Epson Interpreter bundle discovered on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredBundle {
     pub model_id: String,
+    pub product_id: Option<u16>,
     pub name: String,
     pub bundle_path: PathBuf,
     pub firmware_path: Option<PathBuf>,
@@ -140,8 +176,77 @@ pub fn models_root_dir() -> PathBuf {
     PathBuf::from(DEFAULT_MODELS_DIR)
 }
 
-/// Scan the Epson Scan 2 models directory for installed `Interpreter *.bundle` bundles.
-pub fn discover_installed_bundles() -> Vec<DiscoveredBundle> {
+#[derive(Default)]
+struct ParsedHardwareInfo {
+    model_name: Option<String>,
+    product_id: Option<u16>,
+    command_type: Option<i64>,
+    protocol: Option<i64>,
+    interpreter_name: Option<String>,
+}
+
+fn find_model_plist(model_dir: &Path, model_id: &str) -> Option<PathBuf> {
+    let base = model_dir
+        .join(format!("{model_id}.bundle"))
+        .join("Contents/Resources");
+    for region in ["WW", "ALL", "US", "JP", "EU"] {
+        let candidate = base.join(region).join(format!("{model_id}.plist"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn parse_model_plist(plist_path: &Path) -> ParsedHardwareInfo {
+    let output = match std::process::Command::new("plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(plist_path)
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return ParsedHardwareInfo::default(),
+    };
+    let val: serde_json::Value = match serde_json::from_slice(&output.stdout) {
+        Ok(v) => v,
+        Err(_) => return ParsedHardwareInfo::default(),
+    };
+    let hw = match val.get("HardwareInfo") {
+        Some(h) => h,
+        None => return ParsedHardwareInfo::default(),
+    };
+    let model_name = hw
+        .get("ESModelName")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let product_id = hw
+        .get("ESProductID")
+        .and_then(|v| v.as_str())
+        .and_then(|s| u16::from_str_radix(s.trim_start_matches("0x"), 16).ok());
+    let command_type = hw.get("ESCommandType").and_then(|v| v.as_i64());
+    let protocol = hw.get("ESProtocol").and_then(|v| v.as_i64());
+    let interpreter_name = hw
+        .get("ESInterpreterName")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    ParsedHardwareInfo {
+        model_name,
+        product_id,
+        command_type,
+        protocol,
+        interpreter_name,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn parse_model_plist(_plist_path: &Path) -> ParsedHardwareInfo {
+    ParsedHardwareInfo::default()
+}
+
+/// Scan the Epson Scan 2 models directory for all installed `ES*` model directories
+/// (including native `ESC/I-2` models that do not ship an `Interpreter *.bundle`).
+pub fn discover_installed_epson_models() -> Vec<InstalledEpsonModel> {
     let root = models_root_dir();
     let mut found = Vec::new();
     let entries = match std::fs::read_dir(&root) {
@@ -157,42 +262,81 @@ pub fn discover_installed_bundles() -> Vec<DiscoveredBundle> {
             Some(id) if id.starts_with("ES") => id.to_string(),
             _ => continue,
         };
-        let sub_entries = match std::fs::read_dir(&model_dir) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        for sub in sub_entries.flatten() {
-            let p = sub.path();
-            let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if fname.starts_with("Interpreter ") && fname.ends_with(".bundle") && p.is_dir() {
-                let spec = KNOWN_EPSON_MODELS.iter().find(|s| s.model_id == model_id);
-                let name = spec
-                    .map(|s| s.name.to_string())
-                    .unwrap_or_else(|| format!("EPSON {model_id}"));
-                let firmware_path = find_file_with_prefix(&p.join("Contents/Resources"), "Esfw", ".bin");
-                let icc_path = spec.and_then(|s| s.icc_name).and_then(|icc| {
-                    let candidate = PathBuf::from(
-                        "/Library/ColorSync/Profiles",
-                    )
-                    .join(icc);
-                    if candidate.exists() {
-                        Some(candidate)
-                    } else {
-                        find_icc_in_dir(&model_dir, icc)
-                    }
-                });
-                found.push(DiscoveredBundle {
-                    model_id: model_id.clone(),
-                    name,
-                    bundle_path: p,
-                    firmware_path,
-                    icc_path,
-                });
+
+        let plist_path = find_model_plist(&model_dir, &model_id);
+        let parsed = plist_path
+            .as_deref()
+            .map(parse_model_plist)
+            .unwrap_or_default();
+        let spec = KNOWN_EPSON_MODELS.iter().find(|s| s.model_id == model_id);
+
+        let mut bundle_path = None;
+        let mut firmware_path = None;
+        if let Ok(sub_entries) = std::fs::read_dir(&model_dir) {
+            for sub in sub_entries.flatten() {
+                let p = sub.path();
+                let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if fname.starts_with("Interpreter ") && fname.ends_with(".bundle") && p.is_dir() {
+                    firmware_path =
+                        find_file_with_prefix(&p.join("Contents/Resources"), "Esfw", ".bin");
+                    bundle_path = Some(p);
+                    break;
+                }
             }
         }
+        if firmware_path.is_none() {
+            firmware_path = find_file_with_prefix(&model_dir, "Esfw", ".bin")
+                .or_else(|| find_file_with_prefix(&model_dir, "esfw", ".bin"));
+        }
+
+        let icc_path = spec.and_then(|s| s.icc_name).and_then(|icc| {
+            let candidate = PathBuf::from("/Library/ColorSync/Profiles").join(icc);
+            if candidate.exists() {
+                Some(candidate)
+            } else {
+                find_icc_in_dir(&model_dir, icc)
+            }
+        });
+
+        let name = parsed
+            .model_name
+            .or_else(|| spec.map(|s| s.name.to_string()))
+            .unwrap_or_else(|| format!("EPSON {model_id}"));
+        let product_id = parsed.product_id.or_else(|| spec.map(|s| s.product_id));
+
+        found.push(InstalledEpsonModel {
+            model_id,
+            name,
+            product_id,
+            command_type: parsed.command_type,
+            protocol: parsed.protocol,
+            interpreter_name: parsed.interpreter_name,
+            bundle_path,
+            firmware_path,
+            icc_path,
+            plist_path,
+        });
     }
     found.sort_by(|a, b| a.model_id.cmp(&b.model_id));
     found
+}
+
+/// Scan the Epson Scan 2 models directory for installed `Interpreter *.bundle` bundles.
+pub fn discover_installed_bundles() -> Vec<DiscoveredBundle> {
+    discover_installed_epson_models()
+        .into_iter()
+        .filter_map(|m| {
+            let bundle_path = m.bundle_path?;
+            Some(DiscoveredBundle {
+                model_id: m.model_id,
+                product_id: m.product_id,
+                name: m.name,
+                bundle_path,
+                firmware_path: m.firmware_path,
+                icc_path: m.icc_path,
+            })
+        })
+        .collect()
 }
 
 fn find_file_with_prefix(dir: &Path, prefix: &str, suffix: &str) -> Option<PathBuf> {
@@ -249,10 +393,17 @@ pub fn list_connected_epson_usb() -> Result<Vec<ConnectedEpsonDevice>, ScanError
     for info in iter {
         if info.vendor_id() == EPSON_VENDOR_ID {
             let pid = info.product_id();
-            let model_id = KNOWN_EPSON_MODELS
+            let installed = discover_installed_epson_models();
+            let model_id = installed
                 .iter()
-                .find(|s| s.product_id == pid)
-                .map(|s| s.model_id.to_string());
+                .find(|m| m.product_id == Some(pid))
+                .map(|m| m.model_id.clone())
+                .or_else(|| {
+                    KNOWN_EPSON_MODELS
+                        .iter()
+                        .find(|s| s.product_id == pid)
+                        .map(|s| s.model_id.to_string())
+                });
             let product_name = info
                 .product_string()
                 .map(|s| s.to_string())
@@ -279,6 +430,7 @@ pub fn discover_epson_scanners() -> Vec<ScannerDescriptor> {
     let bundles = discover_installed_bundles();
     let usb_devices = list_connected_epson_usb().unwrap_or_default();
     let mut out = Vec::new();
+    let mut seen_models = std::collections::HashSet::new();
 
     for spec in KNOWN_EPSON_MODELS {
         let has_bundle = bundles.iter().any(|b| b.model_id == spec.model_id);
@@ -286,6 +438,7 @@ pub fn discover_epson_scanners() -> Vec<ScannerDescriptor> {
         if !has_bundle && !usb_connected {
             continue;
         }
+        seen_models.insert(spec.model_id.to_string());
         let detail = match (usb_connected, has_bundle) {
             (true, true) => "USB connected · native interpreter ready".to_string(),
             (false, true) => "Interpreter bundle installed · USB not connected".to_string(),
@@ -298,6 +451,30 @@ pub fn discover_epson_scanners() -> Vec<ScannerDescriptor> {
             vendor: "EPSON".to_string(),
             backend: BackendKind::EpsonInterpreter,
             available: usb_connected && has_bundle,
+            detail,
+        });
+    }
+
+    // Also surface any dynamically discovered interpreter bundle not listed in KNOWN_EPSON_MODELS.
+    for b in bundles {
+        if seen_models.contains(&b.model_id) {
+            continue;
+        }
+        let usb_connected = b
+            .product_id
+            .map(|pid| usb_devices.iter().any(|d| d.product_id == pid))
+            .unwrap_or(false);
+        let detail = if usb_connected {
+            "USB connected · native interpreter ready".to_string()
+        } else {
+            "Interpreter bundle installed · USB not connected".to_string()
+        };
+        out.push(ScannerDescriptor {
+            id: format!("epson:{}", b.model_id),
+            name: b.name,
+            vendor: "EPSON".to_string(),
+            backend: BackendKind::EpsonInterpreter,
+            available: usb_connected,
             detail,
         });
     }
@@ -848,34 +1025,51 @@ pub struct EpsonInterpreterScanner {
 #[cfg(all(feature = "usb", target_os = "macos"))]
 impl EpsonInterpreterScanner {
     pub fn open_model(model_id: &str) -> Result<Self, ScanError> {
-        let spec = KNOWN_EPSON_MODELS
-            .iter()
-            .find(|s| s.model_id == model_id)
-            .ok_or_else(|| ScanError::NoScanner(format!("unsupported Epson model: {model_id}")))?;
+        let spec = KNOWN_EPSON_MODELS.iter().find(|s| s.model_id == model_id);
         let bundles = discover_installed_bundles();
         let discovered = bundles
             .into_iter()
             .find(|b| b.model_id == model_id)
             .ok_or_else(|| {
+                let hint = spec
+                    .map(|s| s.bundle_name)
+                    .unwrap_or("Interpreter *.bundle");
                 ScanError::NoScanner(format!(
-                    "interpreter bundle for {model_id} ({}) not found under {}",
-                    spec.bundle_name,
+                    "interpreter bundle for {model_id} ({hint}) not found under {}",
                     models_root_dir().display()
                 ))
             })?;
 
+        let product_id = discovered
+            .product_id
+            .or_else(|| spec.map(|s| s.product_id))
+            .ok_or_else(|| {
+                ScanError::NoScanner(format!(
+                    "unknown USB product ID for Epson model {model_id}"
+                ))
+            })?;
+
+        let model_name = spec
+            .map(|s| s.name.to_string())
+            .unwrap_or_else(|| discovered.name.clone());
+        let bed_width_mm = spec.map(|s| s.bed_width_mm).unwrap_or(215.9);
+        let bed_height_mm = spec.map(|s| s.bed_height_mm).unwrap_or(297.18);
+        let supported_dpis = spec
+            .map(|s| s.supported_dpis.to_vec())
+            .unwrap_or_else(|| vec![75, 100, 150, 300, 600, 1200, 2400]);
+
         let channel =
-            InterpreterChannel::open(&discovered.bundle_path, EPSON_VENDOR_ID, spec.product_id)?;
+            InterpreterChannel::open(&discovered.bundle_path, EPSON_VENDOR_ID, product_id)?;
         let mut session = EsciSession::new(channel);
         session.reset()?;
         let identity = session.identify().unwrap_or_else(|_| EsciIdentity {
             optical_dpi: 6400,
             max_x_px: 54400,
             max_y_px: 74880,
-            bed_width_mm: spec.bed_width_mm,
-            bed_height_mm: spec.bed_height_mm,
+            bed_width_mm,
+            bed_height_mm,
             extended_commands: true,
-            model_name: spec.name.to_string(),
+            model_name: model_name.clone(),
         });
 
         let icc_bytes = discovered
@@ -884,13 +1078,13 @@ impl EpsonInterpreterScanner {
             .and_then(|p| std::fs::read(p).ok());
 
         let caps = ScannerCapabilities {
-            id: format!("epson:{}", spec.model_id),
-            name: spec.name.to_string(),
+            id: format!("epson:{model_id}"),
+            name: model_name,
             vendor: "EPSON".to_string(),
             backend: BackendKind::EpsonInterpreter,
             bed_width_mm: identity.bed_width_mm,
             bed_height_mm: identity.bed_height_mm,
-            supported_dpis: spec.supported_dpis.to_vec(),
+            supported_dpis,
             supports_16bit: true,
             icc_profile_path: discovered.icc_path,
         };
