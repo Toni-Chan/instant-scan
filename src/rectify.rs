@@ -121,7 +121,7 @@ pub fn preview_frame_upright(
     frame: &DetectedFrame,
     max_dim: u32,
 ) -> Result<String, ScanError> {
-    preview_frame_upright_adjusted(prescan, frame, max_dim, ColorAdjustments::default())
+    preview_frame_upright_adjusted(prescan, frame, max_dim, &ColorAdjustments::default())
 }
 
 /// Fast upright preview thumbnail with global output color adjustments applied.
@@ -129,7 +129,7 @@ pub fn preview_frame_upright_adjusted(
     prescan: &ScanImage,
     frame: &DetectedFrame,
     max_dim: u32,
-    adjustments: ColorAdjustments,
+    adjustments: &ColorAdjustments,
 ) -> Result<String, ScanError> {
     let out_w_mm = (frame.width_mm - 2.0 * frame.trim_mm).max(5.0);
     let out_h_mm = (frame.height_mm - 2.0 * frame.trim_mm).max(5.0);

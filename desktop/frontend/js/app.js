@@ -14,6 +14,18 @@
     custom: { w: 80.0, h: 100.0, short: "Custom" },
   };
 
+  const CURVE_PRESETS = {
+    epson_photo: { gamma: 1.22, points: [[0, 0], [1, 1]] },
+    linear: { gamma: 1.0, points: [[0, 0], [1, 1]] },
+    polaroid: { gamma: 1.25, points: [[0, 0], [0.2, 0.26], [0.5, 0.58], [0.8, 0.84], [1, 1]] },
+    s_curve: { gamma: 1.22, points: [[0, 0], [0.25, 0.2], [0.5, 0.52], [0.75, 0.82], [1, 1]] },
+    shadow_lift: { gamma: 1.2, points: [[0, 0], [0.18, 0.27], [0.45, 0.53], [0.78, 0.82], [1, 1]] },
+  };
+
+  function clonePoints(pts) {
+    return pts.map(([x, y]) => [x, y]);
+  }
+
   const state = {
     scanners: [],
     caps: null,
@@ -22,6 +34,7 @@
     selectedId: null,
     outputDir: "",
     drag: null,
+    curveDragIdx: null,
     previewTimer: null,
     adjustments: {
       apply_scanner_icc: true,
@@ -29,7 +42,8 @@
       neutralize_white_border: false,
       black_point: 0,
       white_point: 255,
-      contrast: 0,
+      gamma: 1.22,
+      curve_points: [[0, 0], [1, 1]],
       saturation: 0,
     },
     autoScanEnabled: true,
@@ -87,12 +101,14 @@
     inpApplyIcc: document.getElementById("inp-apply-icc"),
     inpAutoLevels: document.getElementById("inp-auto-levels"),
     inpNeutralizeBorder: document.getElementById("inp-neutralize-border"),
+    inpCurvePreset: document.getElementById("inp-curve-preset"),
+    toneCurveSvg: document.getElementById("tone-curve-svg"),
+    inpGamma: document.getElementById("inp-gamma"),
+    gammaValue: document.getElementById("gamma-value"),
     inpBlackPoint: document.getElementById("inp-black-point"),
     blackPointValue: document.getElementById("black-point-value"),
     inpWhitePoint: document.getElementById("inp-white-point"),
     whitePointValue: document.getElementById("white-point-value"),
-    inpContrast: document.getElementById("inp-contrast"),
-    contrastValue: document.getElementById("contrast-value"),
     inpSaturation: document.getElementById("inp-saturation"),
     saturationValue: document.getElementById("saturation-value"),
     btnResetColor: document.getElementById("btn-reset-color"),
@@ -200,19 +216,215 @@
     return n > 0 ? `+${n}` : `${n}`;
   }
 
+  const CURVE_W = 240;
+  const CURVE_H = 156;
+  const CURVE_PAD = 10;
+  const CURVE_PLOT_W = CURVE_W - CURVE_PAD * 2;
+  const CURVE_PLOT_H = CURVE_H - CURVE_PAD * 2;
+  const CURVE_MAX_POINTS = 9;
+  const CURVE_MIN_DX = 0.03;
+
+  function evalPchipCurve(rawPts, x) {
+    const pts = [...rawPts]
+      .filter((p) => Number.isFinite(p[0]) && Number.isFinite(p[1]))
+      .map(([px, py]) => [Math.max(0, Math.min(1, px)), Math.max(0, Math.min(1, py))])
+      .sort((a, b) => a[0] - b[0]);
+    if (pts.length < 2) return Math.max(0, Math.min(1, x));
+    const n = pts.length;
+    const xc = Math.max(0, Math.min(1, x));
+    if (xc <= pts[0][0]) return pts[0][1];
+    if (xc >= pts[n - 1][0]) return pts[n - 1][1];
+    if (n === 2) {
+      const t = (xc - pts[0][0]) / Math.max(1e-6, pts[1][0] - pts[0][0]);
+      return Math.max(0, Math.min(1, pts[0][1] + (pts[1][1] - pts[0][1]) * t));
+    }
+
+    const h = [];
+    const d = [];
+    for (let i = 0; i < n - 1; i++) {
+      const dx = Math.max(1e-6, pts[i + 1][0] - pts[i][0]);
+      h.push(dx);
+      d.push((pts[i + 1][1] - pts[i][1]) / dx);
+    }
+
+    const m = new Array(n).fill(0);
+    for (let i = 1; i < n - 1; i++) {
+      if (d[i - 1] === 0 || d[i] === 0 || Math.sign(d[i - 1]) !== Math.sign(d[i])) {
+        m[i] = 0;
+      } else {
+        const w1 = 2 * h[i] + h[i - 1];
+        const w2 = h[i] + 2 * h[i - 1];
+        m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
+      }
+    }
+
+    const endSlope = (h0, h1, d0, d1) => {
+      const s = ((2 * h0 + h1) * d0 - h0 * d1) / Math.max(1e-6, h0 + h1);
+      if (Math.sign(s) !== Math.sign(d0)) return 0;
+      if (Math.sign(d0) !== Math.sign(d1) && Math.abs(s) > Math.abs(3 * d0)) return 3 * d0;
+      return s;
+    };
+    m[0] = endSlope(h[0], h[1], d[0], d[1]);
+    m[n - 1] = endSlope(h[n - 2], h[n - 3], d[n - 2], d[n - 3]);
+
+    let seg = 0;
+    for (let i = 0; i < n - 1; i++) {
+      if (xc <= pts[i + 1][0]) {
+        seg = i;
+        break;
+      }
+    }
+    const dx = h[seg];
+    const t = Math.max(0, Math.min(1, (xc - pts[seg][0]) / dx));
+    const t2 = t * t;
+    const t3 = t2 * t;
+    const h00 = 2 * t3 - 3 * t2 + 1;
+    const h10 = t3 - 2 * t2 + t;
+    const h01 = -2 * t3 + 3 * t2;
+    const h11 = t3 - t2;
+    const y = h00 * pts[seg][1] + h10 * dx * m[seg] + h01 * pts[seg + 1][1] + h11 * dx * m[seg + 1];
+    return Math.max(0, Math.min(1, y));
+  }
+
+  function evalCombinedTone(x) {
+    const mbp = state.adjustments.black_point / 255;
+    const mwp = state.adjustments.white_point / 255;
+    const span = Math.max(0.05, mwp - mbp);
+    let v = Math.max(0, Math.min(1, (x - mbp) / span));
+    const g = Math.max(0.4, Math.min(2.5, Number(state.adjustments.gamma) || 1.0));
+    if (Math.abs(g - 1.0) > 1e-4) {
+      v = Math.max(0, Math.min(1, Math.pow(v, 1.0 / g)));
+    }
+    return evalPchipCurve(state.adjustments.curve_points, v);
+  }
+
+  function curveToSvg(nx, ny) {
+    return [
+      CURVE_PAD + nx * CURVE_PLOT_W,
+      CURVE_PAD + (1 - ny) * CURVE_PLOT_H,
+    ];
+  }
+
+  function svgToCurve(clientX, clientY) {
+    const rect = el.toneCurveSvg.getBoundingClientRect();
+    const sx = ((clientX - rect.left) / rect.width) * CURVE_W;
+    const sy = ((clientY - rect.top) / rect.height) * CURVE_H;
+    const nx = Math.max(0, Math.min(1, (sx - CURVE_PAD) / CURVE_PLOT_W));
+    const ny = Math.max(0, Math.min(1, 1 - (sy - CURVE_PAD) / CURVE_PLOT_H));
+    return [nx, ny];
+  }
+
+  function renderToneCurve() {
+    const svg = el.toneCurveSvg;
+    if (!svg) return;
+    svg.innerHTML = "";
+
+    // 4x4 grid lines
+    for (let i = 0; i <= 4; i++) {
+      const t = i / 4;
+      const [gx] = curveToSvg(t, 0);
+      const [, gy] = curveToSvg(0, t);
+      svg.appendChild(svgEl("line", {
+        class: "curve-grid",
+        x1: gx.toFixed(1),
+        y1: CURVE_PAD,
+        x2: gx.toFixed(1),
+        y2: CURVE_H - CURVE_PAD,
+      }));
+      svg.appendChild(svgEl("line", {
+        class: "curve-grid",
+        x1: CURVE_PAD,
+        y1: gy.toFixed(1),
+        x2: CURVE_W - CURVE_PAD,
+        y2: gy.toFixed(1),
+      }));
+    }
+
+    // Diagonal identity reference line
+    const [d0x, d0y] = curveToSvg(0, 0);
+    const [d1x, d1y] = curveToSvg(1, 1);
+    svg.appendChild(svgEl("line", {
+      class: "curve-diag",
+      x1: d0x.toFixed(1),
+      y1: d0y.toFixed(1),
+      x2: d1x.toFixed(1),
+      y2: d1y.toFixed(1),
+    }));
+
+    // Combined transfer curve path
+    const samples = 64;
+    let dPath = "";
+    for (let i = 0; i <= samples; i++) {
+      const x = i / samples;
+      const y = evalCombinedTone(x);
+      const [px, py] = curveToSvg(x, y);
+      dPath += `${i === 0 ? "M" : "L"}${px.toFixed(2)},${py.toFixed(2)} `;
+    }
+    const [endX, baseY] = curveToSvg(1, 0);
+    const [startX] = curveToSvg(0, 0);
+    svg.appendChild(svgEl("path", {
+      class: "curve-area",
+      d: `${dPath}L${endX.toFixed(2)},${baseY.toFixed(2)} L${startX.toFixed(2)},${baseY.toFixed(2)} Z`,
+    }));
+    svg.appendChild(svgEl("path", {
+      class: "curve-path",
+      d: dPath.trim(),
+    }));
+
+    // Interactive control point handles
+    state.adjustments.curve_points.forEach(([nx, ny], idx) => {
+      const [px, py] = curveToSvg(nx, ny);
+      const dot = svgEl("circle", {
+        class: `curve-point${state.curveDragIdx === idx ? " active" : ""}`,
+        cx: px.toFixed(2),
+        cy: py.toFixed(2),
+        r: state.curveDragIdx === idx ? "5.2" : "4.2",
+        "data-idx": String(idx),
+      });
+      dot.addEventListener("pointerdown", (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        state.curveDragIdx = idx;
+        svg.setPointerCapture(e.pointerId);
+        renderToneCurve();
+      });
+      dot.addEventListener("dblclick", (e) => {
+        e.stopPropagation();
+        removeCurvePoint(idx);
+      });
+      dot.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        removeCurvePoint(idx);
+      });
+      svg.appendChild(dot);
+    });
+  }
+
+  function removeCurvePoint(idx) {
+    const pts = state.adjustments.curve_points;
+    if (pts.length <= 2 || idx <= 0 || idx >= pts.length - 1) return;
+    pts.splice(idx, 1);
+    el.inpCurvePreset.value = "custom";
+    renderToneCurve();
+    schedulePreview(selectedFrame(), 0);
+    notifyUserActivity();
+  }
+
   function syncColorControls() {
     el.inpApplyIcc.checked = Boolean(state.adjustments.apply_scanner_icc);
     el.inpAutoLevels.checked = Boolean(state.adjustments.auto_levels);
     el.inpNeutralizeBorder.checked = Boolean(state.adjustments.neutralize_white_border);
     el.inpNeutralizeBorder.disabled = !state.adjustments.auto_levels;
+    el.inpGamma.value = Number(state.adjustments.gamma).toFixed(2);
+    el.gammaValue.textContent = Number(state.adjustments.gamma).toFixed(2);
     el.inpBlackPoint.value = String(state.adjustments.black_point);
     el.blackPointValue.textContent = String(Math.round(Number(state.adjustments.black_point) || 0));
     el.inpWhitePoint.value = String(state.adjustments.white_point);
     el.whitePointValue.textContent = String(Math.round(Number(state.adjustments.white_point) || 255));
-    el.inpContrast.value = String(state.adjustments.contrast);
-    el.contrastValue.textContent = formatSigned(state.adjustments.contrast);
     el.inpSaturation.value = String(state.adjustments.saturation);
     el.saturationValue.textContent = formatSigned(state.adjustments.saturation);
+    renderToneCurve();
   }
 
   function setStatus(msg) {
@@ -756,6 +968,68 @@
     notifyUserActivity();
   });
 
+  el.inpCurvePreset.addEventListener("change", () => {
+    const preset = CURVE_PRESETS[el.inpCurvePreset.value];
+    if (!preset) return;
+    state.adjustments.gamma = preset.gamma;
+    state.adjustments.curve_points = clonePoints(preset.points);
+    syncColorControls();
+    schedulePreview(selectedFrame(), 0);
+    notifyUserActivity();
+  });
+
+  el.toneCurveSvg.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.target.closest(".curve-point")) return;
+    e.preventDefault();
+    const pts = state.adjustments.curve_points;
+    if (pts.length >= CURVE_MAX_POINTS) return;
+    const [nx, ny] = svgToCurve(e.clientX, e.clientY);
+    if (pts.some(([px]) => Math.abs(px - nx) < CURVE_MIN_DX)) return;
+    let insertAt = pts.findIndex(([px]) => px > nx);
+    if (insertAt < 0) insertAt = pts.length;
+    pts.splice(insertAt, 0, [Math.round(nx * 1000) / 1000, Math.round(ny * 1000) / 1000]);
+    state.curveDragIdx = insertAt;
+    el.inpCurvePreset.value = "custom";
+    el.toneCurveSvg.setPointerCapture(e.pointerId);
+    renderToneCurve();
+    schedulePreview(selectedFrame());
+    notifyUserActivity();
+  });
+
+  el.toneCurveSvg.addEventListener("pointermove", (e) => {
+    if (state.curveDragIdx === null) return;
+    const pts = state.adjustments.curve_points;
+    const idx = state.curveDragIdx;
+    const [nx, ny] = svgToCurve(e.clientX, e.clientY);
+    const minX = idx === 0 ? 0 : pts[idx - 1][0] + CURVE_MIN_DX;
+    const maxX = idx === pts.length - 1 ? 1 : pts[idx + 1][0] - CURVE_MIN_DX;
+    pts[idx][0] = Math.round(Math.max(minX, Math.min(maxX, nx)) * 1000) / 1000;
+    pts[idx][1] = Math.round(Math.max(0, Math.min(1, ny)) * 1000) / 1000;
+    el.inpCurvePreset.value = "custom";
+    renderToneCurve();
+    schedulePreview(selectedFrame());
+  });
+
+  function endCurveDrag() {
+    if (state.curveDragIdx !== null) {
+      state.curveDragIdx = null;
+      renderToneCurve();
+      schedulePreview(selectedFrame(), 0);
+      notifyUserActivity();
+    }
+  }
+  el.toneCurveSvg.addEventListener("pointerup", endCurveDrag);
+  el.toneCurveSvg.addEventListener("pointercancel", endCurveDrag);
+
+  el.inpGamma.addEventListener("input", () => {
+    state.adjustments.gamma = Number(el.inpGamma.value);
+    el.gammaValue.textContent = state.adjustments.gamma.toFixed(2);
+    el.inpCurvePreset.value = "custom";
+    renderToneCurve();
+    schedulePreview(selectedFrame());
+    notifyUserActivity();
+  });
+
   el.inpBlackPoint.addEventListener("input", () => {
     const bp = Number(el.inpBlackPoint.value);
     state.adjustments.black_point = Math.max(0, Math.min(120, bp));
@@ -765,6 +1039,7 @@
       el.whitePointValue.textContent = String(Math.round(state.adjustments.white_point));
     }
     el.blackPointValue.textContent = String(Math.round(state.adjustments.black_point));
+    renderToneCurve();
     schedulePreview(selectedFrame());
     notifyUserActivity();
   });
@@ -778,13 +1053,7 @@
       el.blackPointValue.textContent = String(Math.round(state.adjustments.black_point));
     }
     el.whitePointValue.textContent = String(Math.round(state.adjustments.white_point));
-    schedulePreview(selectedFrame());
-    notifyUserActivity();
-  });
-
-  el.inpContrast.addEventListener("input", () => {
-    state.adjustments.contrast = Number(el.inpContrast.value);
-    el.contrastValue.textContent = formatSigned(state.adjustments.contrast);
+    renderToneCurve();
     schedulePreview(selectedFrame());
     notifyUserActivity();
   });
@@ -802,8 +1071,10 @@
     state.adjustments.neutralize_white_border = false;
     state.adjustments.black_point = 0;
     state.adjustments.white_point = 255;
-    state.adjustments.contrast = 0;
+    state.adjustments.gamma = 1.22;
+    state.adjustments.curve_points = [[0, 0], [1, 1]];
     state.adjustments.saturation = 0;
+    el.inpCurvePreset.value = "epson_photo";
     syncColorControls();
     schedulePreview(selectedFrame(), 0);
     notifyUserActivity();

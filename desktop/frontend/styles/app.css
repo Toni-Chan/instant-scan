@@ -401,6 +401,91 @@ select:focus, input:focus {
   opacity: 0.45;
 }
 
+.curve-block {
+  gap: 5px;
+}
+
+.curve-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.curve-header label {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.curve-header select {
+  font-size: 11px;
+  padding: 2px 6px;
+}
+
+.curve-editor {
+  background: #0d0f14;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  line-height: 0;
+}
+
+#tone-curve-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+}
+
+.curve-grid {
+  stroke: rgba(148, 163, 184, 0.16);
+  stroke-width: 1;
+}
+
+.curve-diag {
+  stroke: rgba(148, 163, 184, 0.35);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.curve-area {
+  fill: rgba(245, 158, 11, 0.12);
+  pointer-events: none;
+}
+
+.curve-path {
+  fill: none;
+  stroke: #f59e0b;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.curve-point {
+  fill: #0d0f14;
+  stroke: #38bdf8;
+  stroke-width: 2;
+  cursor: grab;
+}
+
+.curve-point:hover,
+.curve-point.active {
+  fill: #f59e0b;
+  stroke: #fff;
+  cursor: grabbing;
+}
+
+.curve-hint {
+  margin: 0;
+  font-size: 10px;
+  color: var(--text-dim);
+  text-align: center;
+  opacity: 0.85;
+}
+
 .panel-hint {
   margin: 0;
   font-size: 11px;

@@ -1,5 +1,5 @@
 //! Global output color adjustments (scanner ICC -> sRGB, auto/manual black & white point
-//! levels, contrast, and saturation) for rectified scans.
+//! levels, midtone gamma, monotonic PCHIP tone curves, and saturation) for rectified scans.
 
 use serde::{Deserialize, Serialize};
 
@@ -14,8 +14,45 @@ fn default_white_point() -> f32 {
     255.0
 }
 
+fn default_gamma() -> f32 {
+    1.0
+}
+
+fn default_curve_points() -> Vec<[f32; 2]> {
+    vec![[0.0, 0.0], [1.0, 1.0]]
+}
+
+/// Named tone-curve presets (control points in normalized `0.0..=1.0`).
+pub fn preset_curve_points(name: &str) -> Option<Vec<[f32; 2]>> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "linear" | "epson_photo" | "epson-photo" => Some(vec![[0.0, 0.0], [1.0, 1.0]]),
+        "polaroid" => Some(vec![
+            [0.0, 0.0],
+            [0.20, 0.26],
+            [0.50, 0.58],
+            [0.80, 0.84],
+            [1.0, 1.0],
+        ]),
+        "s_curve" | "s-curve" => Some(vec![
+            [0.0, 0.0],
+            [0.25, 0.20],
+            [0.50, 0.52],
+            [0.75, 0.82],
+            [1.0, 1.0],
+        ]),
+        "shadow_lift" | "shadow-lift" => Some(vec![
+            [0.0, 0.0],
+            [0.18, 0.27],
+            [0.45, 0.53],
+            [0.78, 0.82],
+            [1.0, 1.0],
+        ]),
+        _ => None,
+    }
+}
+
 /// Global output color adjustments applied after rectification and before export.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColorAdjustments {
     /// Convert raw scanner RGB to sRGB using the attached scanner ICC profile (e.g. `PERV392R.ICC`).
     #[serde(default = "default_true")]
@@ -33,9 +70,12 @@ pub struct ColorAdjustments {
     /// Manual white point in 8-bit scale `135.0..=255.0` (default `255.0`).
     #[serde(default = "default_white_point")]
     pub white_point: f32,
-    /// Contrast adjustment in `-100.0..=100.0` (`0.0` = neutral, `-100` = `0.5x`, `+100` = `2.0x`).
-    #[serde(default)]
-    pub contrast: f32,
+    /// Midtone gamma (`1.0` = neutral, `> 1.0` lifts midtones/shadows via `x^(1/gamma)`, range `0.40..=2.50`).
+    #[serde(default = "default_gamma")]
+    pub gamma: f32,
+    /// Monotonic cubic Hermite (PCHIP) tone curve control points `[[x, y], ...]` in `0.0..=1.0`.
+    #[serde(default = "default_curve_points")]
+    pub curve_points: Vec<[f32; 2]>,
     /// Saturation adjustment in `-100.0..=100.0` (`-100` = grayscale, `0.0` = neutral, `+100` = `2.0x`).
     #[serde(default)]
     pub saturation: f32,
@@ -49,46 +89,223 @@ impl Default for ColorAdjustments {
             neutralize_white_border: false,
             black_point: 0.0,
             white_point: 255.0,
-            contrast: 0.0,
+            gamma: 1.0,
+            curve_points: default_curve_points(),
             saturation: 0.0,
         }
     }
 }
 
+/// Sanitize and sort curve control points to strictly increasing X in `0.0..=1.0`.
+pub fn sanitize_curve_points(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let mut clean: Vec<[f32; 2]> = points
+        .iter()
+        .filter(|p| p[0].is_finite() && p[1].is_finite())
+        .map(|p| [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0)])
+        .collect();
+    clean.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Enforce strictly increasing X spacing to keep PCHIP slopes finite.
+    let mut dedup: Vec<[f32; 2]> = Vec::with_capacity(clean.len());
+    for pt in clean {
+        if let Some(last) = dedup.last_mut() {
+            if pt[0] - last[0] < 0.005 {
+                last[1] = pt[1];
+                continue;
+            }
+        }
+        dedup.push(pt);
+    }
+
+    if dedup.len() < 2 {
+        return default_curve_points();
+    }
+    dedup
+}
+
+fn is_curve_identity(points: &[[f32; 2]]) -> bool {
+    points.iter().all(|p| (p[0] - p[1]).abs() < 1e-3)
+}
+
 impl ColorAdjustments {
-    /// Recommended defaults for real flatbed scans (Scanner ICC -> sRGB + luminance auto-levels).
+    /// Recommended defaults for real flatbed scans: Scanner ICC -> sRGB + luminance auto-levels
+    /// + Epson Photo gamma (`2.2 / 1.8 ≈ 1.22`) midtone lift.
     pub fn recommended() -> Self {
         Self {
             apply_scanner_icc: true,
             auto_levels: true,
+            gamma: 1.22,
+            curve_points: default_curve_points(),
             ..Self::default()
         }
     }
 
-    pub fn clamped(self) -> Self {
-        let bp = self.black_point.clamp(0.0, 120.0);
-        let wp = self.white_point.clamp(135.0, 255.0).max(bp + 15.0).min(255.0);
+    pub fn clamped(&self) -> Self {
+        let bp = if self.black_point.is_finite() {
+            self.black_point.clamp(0.0, 120.0)
+        } else {
+            0.0
+        };
+        let wp = if self.white_point.is_finite() {
+            self.white_point.clamp(135.0, 255.0).max(bp + 15.0).min(255.0)
+        } else {
+            255.0
+        };
+        let gamma = if self.gamma.is_finite() {
+            self.gamma.clamp(0.40, 2.50)
+        } else {
+            1.0
+        };
+        let saturation = if self.saturation.is_finite() {
+            self.saturation.clamp(-100.0, 100.0)
+        } else {
+            0.0
+        };
         Self {
             apply_scanner_icc: self.apply_scanner_icc,
             auto_levels: self.auto_levels,
             neutralize_white_border: self.neutralize_white_border,
             black_point: bp,
             white_point: wp,
-            contrast: self.contrast.clamp(-100.0, 100.0),
-            saturation: self.saturation.clamp(-100.0, 100.0),
+            gamma,
+            curve_points: sanitize_curve_points(&self.curve_points),
+            saturation,
         }
     }
 
-    pub fn is_tone_identity(self) -> bool {
-        !self.auto_levels
-            && self.black_point.abs() < 1e-4
-            && (255.0 - self.white_point).abs() < 1e-4
-            && self.contrast.abs() < 1e-4
-            && self.saturation.abs() < 1e-4
+    pub fn has_tone_lut(&self) -> bool {
+        self.black_point > 1e-4
+            || (255.0 - self.white_point).abs() > 1e-4
+            || (self.gamma - 1.0).abs() > 1e-4
+            || !is_curve_identity(&self.curve_points)
     }
 
-    pub fn is_identity(self) -> bool {
+    pub fn is_tone_identity(&self) -> bool {
+        !self.auto_levels && !self.has_tone_lut() && self.saturation.abs() < 1e-4
+    }
+
+    pub fn is_identity(&self) -> bool {
         !self.apply_scanner_icc && self.is_tone_identity()
+    }
+}
+
+/// Evaluate a Fritsch-Carlson monotonic cubic Hermite (PCHIP) spline at `x` in `[0.0, 1.0]`.
+/// Guaranteed overshoot-free for monotone segments and always clamped to `[0.0, 1.0]`.
+pub fn evaluate_pchip_curve(points: &[[f32; 2]], x: f32) -> f32 {
+    let pts = sanitize_curve_points(points);
+    let n = pts.len();
+    let x = x.clamp(0.0, 1.0);
+
+    if x <= pts[0][0] {
+        return pts[0][1];
+    }
+    if x >= pts[n - 1][0] {
+        return pts[n - 1][1];
+    }
+    if n == 2 {
+        let t = (x - pts[0][0]) / (pts[1][0] - pts[0][0]).max(1e-6);
+        return (pts[0][1] + (pts[1][1] - pts[0][1]) * t).clamp(0.0, 1.0);
+    }
+
+    // Secant intervals and slopes.
+    let mut h = Vec::with_capacity(n - 1);
+    let mut d = Vec::with_capacity(n - 1);
+    for i in 0..n - 1 {
+        let dx = (pts[i + 1][0] - pts[i][0]).max(1e-6);
+        let dy = pts[i + 1][1] - pts[i][1];
+        h.push(dx);
+        d.push(dy / dx);
+    }
+
+    // Fritsch-Carlson tangent slopes.
+    let mut m = vec![0.0f32; n];
+    for i in 1..n - 1 {
+        if d[i - 1] == 0.0 || d[i] == 0.0 || d[i - 1].signum() != d[i].signum() {
+            m[i] = 0.0;
+        } else {
+            let w1 = 2.0 * h[i] + h[i - 1];
+            let w2 = h[i] + 2.0 * h[i - 1];
+            m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
+        }
+    }
+
+    // One-sided shape-preserving endpoint slopes.
+    let end_slope = |h0: f32, h1: f32, d0: f32, d1: f32| -> f32 {
+        let s = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1).max(1e-6);
+        if s.signum() != d0.signum() {
+            0.0
+        } else if d0.signum() != d1.signum() && s.abs() > (3.0 * d0).abs() {
+            3.0 * d0
+        } else {
+            s
+        }
+    };
+    m[0] = end_slope(h[0], h[1], d[0], d[1]);
+    m[n - 1] = end_slope(h[n - 2], h[n - 3], d[n - 2], d[n - 3]);
+
+    // Locate segment containing x.
+    let mut seg = 0usize;
+    for i in 0..n - 1 {
+        if x <= pts[i + 1][0] {
+            seg = i;
+            break;
+        }
+    }
+    let dx = h[seg];
+    let t = ((x - pts[seg][0]) / dx).clamp(0.0, 1.0);
+    let t2 = t * t;
+    let t3 = t2 * t;
+
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+
+    let y = h00 * pts[seg][1] + h10 * dx * m[seg] + h01 * pts[seg + 1][1] + h11 * dx * m[seg + 1];
+    y.clamp(0.0, 1.0)
+}
+
+const LUT_SIZE: usize = 1025;
+
+struct ToneLut {
+    table: Vec<f32>,
+}
+
+impl ToneLut {
+    fn build(adj: &ColorAdjustments) -> Self {
+        let mbp = adj.black_point / 255.0;
+        let mwp = adj.white_point / 255.0;
+        let m_span = (mwp - mbp).max(0.05);
+        let has_manual_levels = adj.black_point > 1e-4 || (255.0 - adj.white_point).abs() > 1e-4;
+        let inv_gamma = 1.0 / adj.gamma.max(0.40);
+        let has_gamma = (adj.gamma - 1.0).abs() > 1e-4;
+        let has_curve = !is_curve_identity(&adj.curve_points);
+
+        let mut table = Vec::with_capacity(LUT_SIZE);
+        for i in 0..LUT_SIZE {
+            let mut v = i as f32 / (LUT_SIZE - 1) as f32;
+            if has_manual_levels {
+                v = ((v - mbp) / m_span).clamp(0.0, 1.0);
+            }
+            if has_gamma {
+                v = v.powf(inv_gamma).clamp(0.0, 1.0);
+            }
+            if has_curve {
+                v = evaluate_pchip_curve(&adj.curve_points, v);
+            }
+            table.push(v);
+        }
+        Self { table }
+    }
+
+    #[inline]
+    fn sample(&self, x: f32) -> f32 {
+        let max_idx = (LUT_SIZE - 1) as f32;
+        let pos = x.clamp(0.0, 1.0) * max_idx;
+        let i0 = pos as usize;
+        let i1 = (i0 + 1).min(LUT_SIZE - 1);
+        let f = pos - i0 as f32;
+        self.table[i0] + (self.table[i1] - self.table[i0]) * f
     }
 }
 
@@ -173,9 +390,9 @@ fn compute_auto_levels(img: &ScanImage, neutralize_white_border: bool) -> [(f32,
 /// Apply global color pipeline in-place:
 /// 1. Scanner ICC -> sRGB (when enabled and an ICC profile is attached).
 /// 2. Auto black/white point levels (`p0.5` / `p99.5` -> `0..246`).
-/// 3. Manual black/white point levels.
-/// 4. Contrast & saturation.
-pub fn apply_color_adjustments(img: &mut ScanImage, adj: ColorAdjustments) {
+/// 3. Combined 1025-entry LUT: manual black/white point -> midtone gamma -> PCHIP tone curve.
+/// 4. Saturation.
+pub fn apply_color_adjustments(img: &mut ScanImage, adj: &ColorAdjustments) {
     let adj = adj.clamped();
 
     if adj.apply_scanner_icc {
@@ -192,14 +409,14 @@ pub fn apply_color_adjustments(img: &mut ScanImage, adj: ColorAdjustments) {
         None
     };
 
-    let has_manual_levels = adj.black_point > 0.0 || adj.white_point < 255.0;
-    let mbp = adj.black_point / 255.0;
-    let mwp = adj.white_point / 255.0;
-    let m_span = (mwp - mbp).max(0.05);
+    let tone_lut = if adj.has_tone_lut() {
+        Some(ToneLut::build(&adj))
+    } else {
+        None
+    };
 
-    let contrast_factor = 2.0_f32.powf(adj.contrast / 100.0);
     let sat_factor = (1.0 + adj.saturation / 100.0).clamp(0.0, 2.0);
-    let has_cs = adj.contrast.abs() >= 1e-4 || adj.saturation.abs() >= 1e-4;
+    let has_sat = adj.saturation.abs() >= 1e-4;
 
     let adjust_rgb = |mut r: f32, mut g: f32, mut b: f32| -> (f32, f32, f32) {
         if let Some([(bp0, wp0, tw0), (bp1, wp1, tw1), (bp2, wp2, tw2)]) = auto_params {
@@ -208,17 +425,13 @@ pub fn apply_color_adjustments(img: &mut ScanImage, adj: ColorAdjustments) {
             b = ((b - bp2) / (wp2 - bp2).max(0.15) * tw2).clamp(0.0, 1.0);
         }
 
-        if has_manual_levels {
-            r = ((r - mbp) / m_span).clamp(0.0, 1.0);
-            g = ((g - mbp) / m_span).clamp(0.0, 1.0);
-            b = ((b - mbp) / m_span).clamp(0.0, 1.0);
+        if let Some(ref lut) = tone_lut {
+            r = lut.sample(r);
+            g = lut.sample(g);
+            b = lut.sample(b);
         }
 
-        if has_cs {
-            r = ((r - 0.5) * contrast_factor + 0.5).clamp(0.0, 1.0);
-            g = ((g - 0.5) * contrast_factor + 0.5).clamp(0.0, 1.0);
-            b = ((b - 0.5) * contrast_factor + 0.5).clamp(0.0, 1.0);
-
+        if has_sat {
             let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
             r = (y + (r - y) * sat_factor).clamp(0.0, 1.0);
             g = (y + (g - y) * sat_factor).clamp(0.0, 1.0);
@@ -263,7 +476,7 @@ mod tests {
     fn identity_leaves_rgb8_and_rgb16_unchanged() {
         let orig8 = vec![12u8, 128, 240, 64, 100, 180];
         let mut img8 = ScanImage::new_rgb8(2, 1, 300.0, (0.0, 0.0), orig8.clone());
-        apply_color_adjustments(&mut img8, ColorAdjustments::default());
+        apply_color_adjustments(&mut img8, &ColorAdjustments::default());
         match img8.pixels {
             ImagePixels::Rgb8(data) => assert_eq!(data, orig8),
             _ => panic!("expected Rgb8"),
@@ -271,7 +484,7 @@ mod tests {
 
         let orig16 = vec![1024u16, 32768, 64000, 5000, 20000, 50000];
         let mut img16 = ScanImage::new_rgb16(2, 1, 300.0, (0.0, 0.0), orig16.clone());
-        apply_color_adjustments(&mut img16, ColorAdjustments::default());
+        apply_color_adjustments(&mut img16, &ColorAdjustments::default());
         match img16.pixels {
             ImagePixels::Rgb16(data) => assert_eq!(data, orig16),
             _ => panic!("expected Rgb16"),
@@ -283,7 +496,7 @@ mod tests {
         let mut img8 = ScanImage::new_rgb8(1, 1, 300.0, (0.0, 0.0), vec![220, 90, 40]);
         apply_color_adjustments(
             &mut img8,
-            ColorAdjustments {
+            &ColorAdjustments {
                 saturation: -100.0,
                 ..ColorAdjustments::default()
             },
@@ -299,7 +512,7 @@ mod tests {
         let mut img16 = ScanImage::new_rgb16(1, 1, 300.0, (0.0, 0.0), vec![55000, 18000, 9000]);
         apply_color_adjustments(
             &mut img16,
-            ColorAdjustments {
+            &ColorAdjustments {
                 saturation: -100.0,
                 ..ColorAdjustments::default()
             },
@@ -318,7 +531,7 @@ mod tests {
         let mut img = ScanImage::new_rgb8(2, 1, 300.0, (0.0, 0.0), vec![200, 120, 100, 140, 140, 140]);
         apply_color_adjustments(
             &mut img,
-            ColorAdjustments {
+            &ColorAdjustments {
                 saturation: 50.0,
                 ..ColorAdjustments::default()
             },
@@ -335,37 +548,54 @@ mod tests {
     }
 
     #[test]
-    fn contrast_widens_and_compresses_distance_from_midpoint() {
-        let mut hi = ScanImage::new_rgb8(2, 1, 300.0, (0.0, 0.0), vec![80, 80, 80, 180, 180, 180]);
-        let mut lo = hi.clone();
-
+    fn gamma_lifts_midtones_while_pinning_black_and_white() {
+        let mut img = ScanImage::new_rgb8(3, 1, 300.0, (0.0, 0.0), vec![0, 0, 0, 128, 128, 128, 255, 255, 255]);
         apply_color_adjustments(
-            &mut hi,
-            ColorAdjustments {
-                contrast: 50.0,
+            &mut img,
+            &ColorAdjustments {
+                apply_scanner_icc: false,
+                gamma: 1.22,
                 ..ColorAdjustments::default()
             },
         );
-        apply_color_adjustments(
-            &mut lo,
-            ColorAdjustments {
-                contrast: -50.0,
-                ..ColorAdjustments::default()
-            },
-        );
-
-        match (hi.pixels, lo.pixels) {
-            (ImagePixels::Rgb8(h), ImagePixels::Rgb8(l)) => {
-                assert!(h[0] < 80 && h[3] > 180, "positive contrast must widen spread");
-                assert!(l[0] > 80 && l[3] < 180, "negative contrast must compress spread");
+        match img.pixels {
+            ImagePixels::Rgb8(d) => {
+                assert_eq!(d[0], 0);
+                assert!(d[3] >= 140 && d[3] <= 155, "expected lifted midtone ~145, got {}", d[3]);
+                assert_eq!(d[6], 255);
             }
             _ => panic!("expected Rgb8"),
         }
     }
 
     #[test]
+    fn pchip_s_curve_widens_contrast_without_overshoot() {
+        let pts = preset_curve_points("s_curve").unwrap();
+        let mut prev = 0.0f32;
+        for i in 0..=100 {
+            let x = i as f32 / 100.0;
+            let y = evaluate_pchip_curve(&pts, x);
+            assert!(y >= prev - 1e-5, "non-monotonic S-curve at x={x}: {y} < {prev}");
+            assert!((0.0..=1.0).contains(&y));
+            prev = y;
+        }
+        assert!(evaluate_pchip_curve(&pts, 0.25) < 0.24);
+        assert!(evaluate_pchip_curve(&pts, 0.75) > 0.78);
+    }
+
+    #[test]
+    fn pchip_shadow_lift_brightens_shadows_and_preserves_highlights() {
+        let pts = preset_curve_points("shadow_lift").unwrap();
+        let s = evaluate_pchip_curve(&pts, 0.18);
+        let h = evaluate_pchip_curve(&pts, 0.90);
+        assert!(s > 0.25, "expected shadow lift at 0.18, got {s}");
+        assert!(h > 0.89 && h <= 0.94, "expected gentle highlight hold at 0.90, got {h}");
+        assert_eq!(evaluate_pchip_curve(&pts, 0.0), 0.0);
+        assert_eq!(evaluate_pchip_curve(&pts, 1.0), 1.0);
+    }
+
+    #[test]
     fn auto_levels_luminance_lifts_dark_white_point_without_clipping_255() {
-        // 100 dark pixels (10,10,10) + 100 mid pixels (100,100,100) + 100 dim-white border pixels (190,200,194)
         let mut data = Vec::with_capacity(300 * 3);
         for _ in 0..100 {
             data.extend_from_slice(&[10, 10, 10]);
@@ -377,15 +607,12 @@ mod tests {
             data.extend_from_slice(&[190, 200, 194]);
         }
         let mut img = ScanImage::new_rgb8(300, 1, 100.0, (0.0, 0.0), data);
-        apply_color_adjustments(&mut img, ColorAdjustments::recommended());
+        apply_color_adjustments(&mut img, &ColorAdjustments::recommended());
         match img.pixels {
             ImagePixels::Rgb8(d) => {
-                // Dark point pulled to ~0
                 assert!(d[0] <= 2);
-                // Border lifted to near 246 without blowing out flat to 255
                 let b_idx = 290 * 3;
                 assert!(d[b_idx] >= 225 && d[b_idx + 1] <= 252, "border={:?}", &d[b_idx..b_idx + 3]);
-                // Green tint preserved in luminance-linked mode (G > R)
                 assert!(d[b_idx + 1] > d[b_idx]);
             }
             _ => panic!("expected Rgb8"),
@@ -407,7 +634,7 @@ mod tests {
         let mut img = ScanImage::new_rgb8(300, 1, 100.0, (0.0, 0.0), data);
         apply_color_adjustments(
             &mut img,
-            ColorAdjustments {
+            &ColorAdjustments {
                 auto_levels: true,
                 neutralize_white_border: true,
                 ..ColorAdjustments::default()
@@ -431,7 +658,7 @@ mod tests {
         let mut img = ScanImage::new_rgb8(3, 1, 100.0, (0.0, 0.0), vec![20, 20, 20, 110, 110, 110, 200, 200, 200]);
         apply_color_adjustments(
             &mut img,
-            ColorAdjustments {
+            &ColorAdjustments {
                 apply_scanner_icc: false,
                 black_point: 20.0,
                 white_point: 200.0,

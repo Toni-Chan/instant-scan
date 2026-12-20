@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use instant_scan_core::adjust::preset_curve_points;
 use instant_scan_core::{
     apply_color_adjustments, detect_frames, open_scanner, plan_fine_scans, rectify_frame,
     save_scan_image, BackgroundMode, BitDepth, ColorAdjustments, DetectOptions, ExportFormat,
@@ -19,13 +20,46 @@ struct CliArgs {
     prefix: String,
     background: BackgroundMode,
     merge_strips: bool,
-    contrast: f32,
+    gamma: f32,
+    curve_spec: String,
+    curve_points: Vec<[f32; 2]>,
     saturation: f32,
     apply_scanner_icc: bool,
     auto_levels: bool,
     neutralize_white_border: bool,
     black_point: f32,
     white_point: f32,
+}
+
+fn parse_curve_spec(spec: &str) -> Result<Vec<[f32; 2]>, String> {
+    if let Some(preset) = preset_curve_points(spec) {
+        return Ok(preset);
+    }
+    let mut pts = Vec::new();
+    for pair in spec.split(',') {
+        let trimmed = pair.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((xs, ys)) = trimmed.split_once(':') else {
+            return Err(format!(
+                "invalid --curve value '{spec}' (use linear|polaroid|s-curve|shadow-lift or x:y,...)"
+            ));
+        };
+        let x = xs
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| format!("invalid curve X '{xs}'"))?;
+        let y = ys
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| format!("invalid curve Y '{ys}'"))?;
+        pts.push([x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]);
+    }
+    if pts.len() < 2 {
+        return Err("custom --curve requires at least two x:y points".to_string());
+    }
+    Ok(pts)
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -41,7 +75,9 @@ fn parse_args() -> Result<CliArgs, String> {
         prefix: "instant".to_string(),
         background: BackgroundMode::Auto,
         merge_strips: true,
-        contrast: 0.0,
+        gamma: 1.22,
+        curve_spec: "linear".to_string(),
+        curve_points: vec![[0.0, 0.0], [1.0, 1.0]],
         saturation: 0.0,
         apply_scanner_icc: true,
         auto_levels: true,
@@ -113,11 +149,16 @@ fn parse_args() -> Result<CliArgs, String> {
                     .map_err(|_| "invalid --white-point (expected 135..255)".to_string())?
                     .clamp(135.0, 255.0);
             }
-            "--contrast" => {
-                args.contrast = need_val()?
+            "--gamma" => {
+                args.gamma = need_val()?
                     .parse::<f32>()
-                    .map_err(|_| "invalid --contrast (expected -100..100)".to_string())?
-                    .clamp(-100.0, 100.0);
+                    .map_err(|_| "invalid --gamma (expected 0.40..2.50)".to_string())?
+                    .clamp(0.40, 2.50);
+            }
+            "--curve" => {
+                let spec = need_val()?;
+                args.curve_points = parse_curve_spec(&spec)?;
+                args.curve_spec = spec;
             }
             "--saturation" => {
                 args.saturation = need_val()?
@@ -155,7 +196,8 @@ OPTIONS:
     --neutralize-border     Per-channel auto-levels to remove white-border tint
     --black-point <0..120>  Manual black point (default: 0)
     --white-point <135..255> Manual white point (default: 255)
-    --contrast <VAL>        Global output contrast, -100..100 (default: 0)
+    --gamma <0.40..2.50>    Midtone gamma lift (default: 1.22)
+    --curve <PRESET|PTS>    linear | polaroid | s-curve | shadow-lift | x:y,...
     --saturation <VAL>      Global output saturation, -100..100 (default: 0)
     --no-merge-strips       Scan each frame separately instead of merging Y-overlapping strips"
     );
@@ -247,19 +289,21 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         neutralize_white_border: args.neutralize_white_border,
         black_point: args.black_point,
         white_point: args.white_point,
-        contrast: args.contrast,
+        gamma: args.gamma,
+        curve_points: args.curve_points,
         saturation: args.saturation,
     }
     .clamped();
     if !adjustments.is_identity() {
         println!(
-            "Tone pipeline: icc={}, auto_levels={}, neutralize_border={}, bp={:.0}, wp={:.0}, contrast={:+.1}, saturation={:+.1}",
+            "Tone pipeline: icc={}, auto_levels={}, neutralize_border={}, bp={:.0}, wp={:.0}, gamma={:.2}, curve={}, saturation={:+.1}",
             adjustments.apply_scanner_icc,
             adjustments.auto_levels,
             adjustments.neutralize_white_border,
             adjustments.black_point,
             adjustments.white_point,
-            adjustments.contrast,
+            adjustments.gamma,
+            args.curve_spec,
             adjustments.saturation
         );
     }
@@ -285,7 +329,7 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         for &fi in &strip.frame_indices {
             let frame = &det.frames[fi];
             let mut rectified = rectify_frame(&region, frame, &rectify_opts)?;
-            apply_color_adjustments(&mut rectified, adjustments);
+            apply_color_adjustments(&mut rectified, &adjustments);
             let out_path = save_scan_image(&rectified, frame.format, &export_opts, saved_count + 1)?;
             saved_count += 1;
             println!(

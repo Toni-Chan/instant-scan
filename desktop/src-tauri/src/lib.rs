@@ -271,7 +271,8 @@ fn preview_frame(
         .prescan
         .as_ref()
         .ok_or_else(|| "no prescan available".to_string())?;
-    preview_frame_upright_adjusted(prescan, &frame, 420, adjustments.unwrap_or_default())
+    let adj = adjustments.unwrap_or_default();
+    preview_frame_upright_adjusted(prescan, &frame, 420, &adj)
         .map_err(map_scan_err)
 }
 
@@ -359,7 +360,7 @@ async fn fine_scan_and_save(
                 let frame = &frames[fi];
                 let mut rectified = rectify_frame_cancellable(&region, frame, &rectify_opts, &token)
                     .map_err(map_scan_err)?;
-                apply_color_adjustments(&mut rectified, adj);
+                apply_color_adjustments(&mut rectified, &adj);
                 ready.push((frame.clone(), rectified));
             }
         }

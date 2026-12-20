@@ -129,6 +129,30 @@
               <span>Neutralize white border</span>
             </label>
           </div>
+          <div class="control-stack curve-block">
+            <div class="curve-header">
+              <label for="inp-curve-preset">Tone Curve</label>
+              <select id="inp-curve-preset" aria-label="Tone curve preset">
+                <option value="epson_photo" selected>Epson Photo (γ 1.22)</option>
+                <option value="linear">Linear (γ 1.00)</option>
+                <option value="polaroid">Polaroid Lift</option>
+                <option value="s_curve">Filmic S-Curve</option>
+                <option value="shadow_lift">Shadow Lift</option>
+                <option value="custom">Custom</option>
+              </select>
+            </div>
+            <div class="curve-editor">
+              <svg id="tone-curve-svg" viewBox="0 0 240 156" role="application" aria-label="Tone curve editor"></svg>
+            </div>
+            <p class="curve-hint">Click curve to add · Drag points · Double-click point to remove</p>
+          </div>
+          <div class="control-stack">
+            <div class="slider-header">
+              <label for="inp-gamma">Gamma</label>
+              <span id="gamma-value" class="slider-value">1.22</span>
+            </div>
+            <input id="inp-gamma" type="range" min="0.50" max="2.50" step="0.02" value="1.22" />
+          </div>
           <div class="control-stack">
             <div class="slider-header">
               <label for="inp-black-point">Black Point</label>
@@ -142,13 +166,6 @@
               <span id="white-point-value" class="slider-value">255</span>
             </div>
             <input id="inp-white-point" type="range" min="135" max="255" step="1" value="255" />
-          </div>
-          <div class="control-stack">
-            <div class="slider-header">
-              <label for="inp-contrast">Contrast</label>
-              <span id="contrast-value" class="slider-value">0</span>
-            </div>
-            <input id="inp-contrast" type="range" min="-100" max="100" step="1" value="0" />
           </div>
           <div class="control-stack">
             <div class="slider-header">
