@@ -391,7 +391,7 @@ fn preview_frame(
         .as_ref()
         .ok_or_else(|| "no prescan available".to_string())?;
     let adj = adjustments.unwrap_or_default();
-    preview_frame_upright_adjusted(prescan, &frame, 420, &adj).map_err(map_scan_err)
+    preview_frame_upright_adjusted(prescan, &frame, 840, &adj).map_err(map_scan_err)
 }
 
 #[tauri::command]
@@ -628,7 +628,7 @@ async fn fine_scan_and_save(
                 rollback(&written_paths);
                 return Err(CANCELLED_ERR.to_string());
             }
-            let thumb = match rectified.encode_png_data_url(280) {
+            let thumb = match rectified.encode_png_data_url(1200) {
                 Ok(t) => t,
                 Err(e) => {
                     rollback(&written_paths);

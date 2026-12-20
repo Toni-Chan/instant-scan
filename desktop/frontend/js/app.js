@@ -32,10 +32,19 @@
     prescan: null,
     frames: [],
     selectedId: null,
-    outputDir: "",
+    rawBedOpen: false,
+    activeTab: "frames",
+    gallerySize: "large",
+    previewUrls: new Map(),
+    savedByFrameId: new Map(),
+    savedHistory: [],
+    previewBatchSeq: 0,
+    framePreviewTimers: new Map(),
+    allPreviewTimer: null,
+    lightbox: { mode: null, index: 0 },
     drag: null,
     curveDragIdx: null,
-    previewTimer: null,
+    outputDir: "",
     adjustments: {
       apply_scanner_icc: true,
       auto_levels: true,
@@ -59,6 +68,24 @@
 
   const el = {
     status: document.getElementById("status-line"),
+    workspace: document.getElementById("workspace"),
+    bedPane: document.getElementById("bed-pane"),
+    btnExpandBedRail: document.getElementById("btn-expand-bed-rail"),
+    railFrameCount: document.getElementById("rail-frame-count"),
+    railBedThumb: document.getElementById("rail-bed-thumb"),
+    btnCollapseBed: document.getElementById("btn-collapse-bed"),
+    btnToggleRawBed: document.getElementById("btn-toggle-raw-bed"),
+    tabFrames: document.getElementById("tab-frames"),
+    tabFramesCount: document.getElementById("tab-frames-count"),
+    tabSaved: document.getElementById("tab-saved"),
+    tabSavedCount: document.getElementById("tab-saved-count"),
+    gallerySize: document.getElementById("gallery-size"),
+    btnGalleryRedetect: document.getElementById("btn-gallery-redetect"),
+    galleryEmpty: document.getElementById("gallery-empty"),
+    galleryEmptyTitle: document.getElementById("gallery-empty-title"),
+    galleryEmptyDesc: document.getElementById("gallery-empty-desc"),
+    btnEmptyOpenBed: document.getElementById("btn-empty-open-bed"),
+    frameGallery: document.getElementById("frame-gallery"),
     scannerSelect: document.getElementById("scanner-select"),
     btnOpenFile: document.getElementById("btn-open-file"),
     prescanDpi: document.getElementById("prescan-dpi"),
@@ -88,8 +115,9 @@
     frameList: document.getElementById("frame-list"),
     inspectorBody: document.getElementById("inspector-body"),
     inspectorEmpty: document.getElementById("inspector-empty"),
-    uprightPreview: document.getElementById("upright-preview"),
     chinBadge: document.getElementById("chin-badge"),
+    btnEditOnBed: document.getElementById("btn-edit-on-bed"),
+    btnInspectorDelete: document.getElementById("btn-inspector-delete"),
     inpEnabled: document.getElementById("inp-enabled"),
     inpLabel: document.getElementById("inp-label"),
     inpFormat: document.getElementById("inp-format"),
@@ -121,6 +149,16 @@
     inpAutoDelay: document.getElementById("inp-auto-delay"),
     gallerySummary: document.getElementById("gallery-summary"),
     savedGallery: document.getElementById("saved-gallery"),
+    lightboxDialog: document.getElementById("lightbox-dialog"),
+    lightboxTitle: document.getElementById("lightbox-title"),
+    lightboxSubtitle: document.getElementById("lightbox-subtitle"),
+    lightboxImg: document.getElementById("lightbox-img"),
+    btnLbRotCcw: document.getElementById("btn-lb-rot-ccw"),
+    btnLbRotCw: document.getElementById("btn-lb-rot-cw"),
+    btnLbRot180: document.getElementById("btn-lb-rot-180"),
+    btnLbPrev: document.getElementById("btn-lb-prev"),
+    btnLbNext: document.getElementById("btn-lb-next"),
+    btnLbClose: document.getElementById("btn-lb-close"),
   };
 
   function updateCancelButton() {
@@ -406,13 +444,23 @@
     });
   }
 
+  function setRawBedOpen(open) {
+    state.rawBedOpen = Boolean(open);
+    el.workspace.classList.toggle("raw-bed-open", state.rawBedOpen);
+    el.bedPane.classList.toggle("collapsed", !state.rawBedOpen);
+    const expanded = String(state.rawBedOpen);
+    el.btnToggleRawBed.setAttribute("aria-expanded", expanded);
+    el.btnExpandBedRail.setAttribute("aria-expanded", expanded);
+    el.btnToggleRawBed.textContent = state.rawBedOpen ? "Hide Raw Bed" : "Show Raw Bed";
+  }
+
   function removeCurvePoint(idx) {
     const pts = state.adjustments.curve_points;
     if (pts.length <= 2 || idx <= 0 || idx >= pts.length - 1) return;
     pts.splice(idx, 1);
     el.inpCurvePreset.value = "custom";
     renderToneCurve();
-    schedulePreview(selectedFrame(), 0);
+    scheduleAllPreviews(0, true);
     notifyUserActivity();
   }
 
@@ -678,22 +726,93 @@
     el.chinBadge.textContent = f.chin_confidence > 0.3 ? `chin ${Math.round(f.chin_confidence * 100)}%` : "";
   }
 
-  function schedulePreview(frame, delayMs = 90) {
-    clearTimeout(state.previewTimer);
+  function schedulePreview(frame, delayMs = 80, clearSaved = true) {
     if (!frame || !state.prescan) return;
-    state.previewTimer = setTimeout(async () => {
+    const prevTimer = state.framePreviewTimers.get(frame.id);
+    if (prevTimer) clearTimeout(prevTimer);
+    if (clearSaved) {
+      state.savedByFrameId.delete(frame.id);
+    }
+    const timer = setTimeout(async () => {
+      state.framePreviewTimers.delete(frame.id);
+      if (!state.prescan) return;
+      const current = state.frames.find((x) => x.id === frame.id);
+      if (!current) return;
       try {
         const url = await invoke("preview_frame", {
-          frame,
+          frame: current,
           adjustments: state.adjustments,
         });
-        if (state.selectedId === frame.id) {
-          el.uprightPreview.src = url;
+        state.previewUrls.set(current.id, url);
+        updateFrameCardImageInPlace(current.id);
+        if (el.lightboxDialog.open && state.lightbox.mode === "frames") {
+          const lbFrame = state.frames[state.lightbox.index];
+          if (lbFrame && lbFrame.id === current.id) {
+            renderLightbox();
+          }
         }
       } catch (err) {
         console.warn("preview_frame failed:", err);
       }
     }, delayMs);
+    state.framePreviewTimers.set(frame.id, timer);
+  }
+
+  function scheduleAllPreviews(delayMs = 90, clearSaved = false) {
+    if (state.allPreviewTimer) clearTimeout(state.allPreviewTimer);
+    if (!state.prescan || state.frames.length === 0) return;
+    if (clearSaved) {
+      state.savedByFrameId.clear();
+      renderGallery();
+    }
+    state.allPreviewTimer = setTimeout(async () => {
+      state.allPreviewTimer = null;
+      if (!state.prescan || state.frames.length === 0) return;
+      const seq = ++state.previewBatchSeq;
+      const snapshot = state.frames.map((f) => ({ ...f }));
+      const adj = {
+        ...state.adjustments,
+        curve_points: clonePoints(state.adjustments.curve_points),
+      };
+      await Promise.all(
+        snapshot.map(async (f) => {
+          try {
+            const url = await invoke("preview_frame", { frame: f, adjustments: adj });
+            if (seq !== state.previewBatchSeq) return;
+            state.previewUrls.set(f.id, url);
+            updateFrameCardImageInPlace(f.id);
+            if (el.lightboxDialog.open && state.lightbox.mode === "frames") {
+              const lbFrame = state.frames[state.lightbox.index];
+              if (lbFrame && lbFrame.id === f.id) {
+                renderLightbox();
+              }
+            }
+          } catch (err) {
+            console.warn("preview_frame failed:", err);
+          }
+        })
+      );
+    }, delayMs);
+  }
+
+  function updateFrameCardImageInPlace(frameId) {
+    const card = el.frameGallery.querySelector(`.gallery-card[data-frame-id="${CSS.escape(frameId)}"]`);
+    if (!card) return;
+    const saved = state.savedByFrameId.get(frameId);
+    const url = saved?.thumb_data_url || state.previewUrls.get(frameId);
+    if (!url) return;
+    const media = card.querySelector(".gallery-media");
+    if (!media) return;
+    let img = media.querySelector("img");
+    if (!img) {
+      const placeholder = media.querySelector(".gallery-placeholder");
+      if (placeholder) placeholder.remove();
+      img = document.createElement("img");
+      img.alt = card.dataset.label || "Frame preview";
+      img.draggable = false;
+      media.prepend(img);
+    }
+    if (img.src !== url) img.src = url;
   }
 
   function formatDuration(sec) {
@@ -757,9 +876,343 @@
     }
   }
 
+  function setActiveTab(tab) {
+    state.activeTab = tab === "saved" ? "saved" : "frames";
+    renderGallery();
+  }
+
+  function rotateFrameById(frameId, delta) {
+    const f = state.frames.find((x) => x.id === frameId);
+    if (!f) return;
+    f.rotation_deg = normAngle(f.rotation_deg + delta);
+    state.selectedId = f.id;
+    state.savedByFrameId.delete(f.id);
+    renderUI();
+    schedulePreview(f, 0, true);
+    if (el.lightboxDialog.open && state.lightbox.mode === "frames") {
+      renderLightbox();
+    }
+    notifyUserActivity();
+  }
+
+  function openLightbox(mode, index) {
+    const list = mode === "saved" ? state.savedHistory : state.frames;
+    if (!list.length) return;
+    state.lightbox = {
+      mode,
+      index: Math.max(0, Math.min(list.length - 1, index)),
+    };
+    renderLightbox();
+    if (!el.lightboxDialog.open) {
+      el.lightboxDialog.showModal();
+    }
+  }
+
+  function stepLightbox(delta) {
+    const list = state.lightbox.mode === "saved" ? state.savedHistory : state.frames;
+    if (!list.length) return;
+    state.lightbox.index = (state.lightbox.index + delta + list.length) % list.length;
+    if (state.lightbox.mode === "frames") {
+      state.selectedId = state.frames[state.lightbox.index].id;
+      renderFrameList();
+      renderOverlay();
+      const f = selectedFrame();
+      if (f) syncInspectorFields(f);
+      updateGallerySelectionClasses();
+    }
+    renderLightbox();
+  }
+
+  function renderLightbox() {
+    const mode = state.lightbox.mode;
+    const isFrames = mode === "frames";
+    const list = isFrames ? state.frames : state.savedHistory;
+    if (!list.length) {
+      if (el.lightboxDialog.open) el.lightboxDialog.close();
+      return;
+    }
+    const idx = Math.max(0, Math.min(list.length - 1, state.lightbox.index));
+    state.lightbox.index = idx;
+
+    el.btnLbRotCcw.hidden = !isFrames;
+    el.btnLbRotCw.hidden = !isFrames;
+    el.btnLbRot180.hidden = !isFrames;
+    el.btnLbPrev.disabled = list.length <= 1;
+    el.btnLbNext.disabled = list.length <= 1;
+
+    if (isFrames) {
+      const f = list[idx];
+      const saved = state.savedByFrameId.get(f.id);
+      const url = saved?.thumb_data_url || state.previewUrls.get(f.id) || "";
+      el.lightboxTitle.textContent = f.label;
+      el.lightboxSubtitle.textContent = saved
+        ? `Saved · ${saved.width} × ${saved.height} px · ${Math.round(saved.dpi)} DPI`
+        : `${FORMAT_DIMS[f.format]?.short || "Custom"} · ${f.width_mm.toFixed(1)} × ${f.height_mm.toFixed(1)} mm · ${f.rotation_deg.toFixed(1)}°`;
+      if (url) el.lightboxImg.src = url;
+      else el.lightboxImg.removeAttribute("src");
+    } else {
+      const item = list[idx];
+      el.lightboxTitle.textContent = item.label;
+      el.lightboxSubtitle.textContent = `${item.width} × ${item.height} px · ${Math.round(item.dpi)} DPI · ${item.path.split(/[/\\]/).pop()}`;
+      el.lightboxImg.src = item.thumb_data_url;
+    }
+  }
+
+  function updateGallerySelectionClasses() {
+    el.frameGallery.querySelectorAll(".gallery-card").forEach((card) => {
+      card.classList.toggle("selected", card.dataset.frameId === state.selectedId);
+    });
+  }
+
+  function renderGallery() {
+    const frameCount = state.frames.length;
+    const savedCount = state.savedHistory.length;
+    el.tabFramesCount.textContent = String(frameCount);
+    el.tabSavedCount.textContent = String(savedCount);
+    el.railFrameCount.textContent = String(frameCount);
+
+    el.tabFrames.classList.toggle("active", state.activeTab === "frames");
+    el.tabFrames.setAttribute("aria-selected", String(state.activeTab === "frames"));
+    el.tabSaved.classList.toggle("active", state.activeTab === "saved");
+    el.tabSaved.setAttribute("aria-selected", String(state.activeTab === "saved"));
+
+    const sizeClass = `size-${state.gallerySize}`;
+    el.frameGallery.className = `gallery-grid ${sizeClass}`;
+    el.savedGallery.className = `gallery-grid ${sizeClass}`;
+
+    if (state.activeTab === "frames") {
+      el.savedGallery.hidden = true;
+      if (frameCount === 0) {
+        el.frameGallery.hidden = true;
+        el.galleryEmpty.hidden = false;
+        if (!state.prescan) {
+          el.galleryEmptyTitle.textContent = "Load a flatbed or press Prescan";
+          el.galleryEmptyDesc.textContent = "Detected frames and scanned instant prints appear here as large upright previews. Expand Raw Bed on the left anytime to adjust crop boxes directly on the flatbed.";
+          el.btnEmptyOpenBed.hidden = true;
+          el.gallerySummary.textContent = "No prescan yet";
+        } else {
+          el.galleryEmptyTitle.textContent = "No instant frames detected";
+          el.galleryEmptyDesc.textContent = "Try switching Backing mode and clicking Re-detect, or open the Raw Bed panel to add frames manually.";
+          el.btnEmptyOpenBed.hidden = false;
+          el.gallerySummary.textContent = "0 frames detected";
+        }
+        return;
+      }
+
+      el.galleryEmpty.hidden = true;
+      el.frameGallery.hidden = false;
+      const savedFreshCount = state.frames.filter((f) => state.savedByFrameId.has(f.id)).length;
+      el.gallerySummary.textContent = savedFreshCount > 0
+        ? `${frameCount} frame(s) · ${savedFreshCount} saved`
+        : `${frameCount} frame(s) · live preview`;
+
+      el.frameGallery.innerHTML = "";
+      state.frames.forEach((f, idx) => {
+        const saved = state.savedByFrameId.get(f.id);
+        const url = saved?.thumb_data_url || state.previewUrls.get(f.id) || null;
+        const card = document.createElement("article");
+        card.className = `gallery-card${f.id === state.selectedId ? " selected" : ""}${f.enabled ? "" : " disabled"}`;
+        card.dataset.frameId = f.id;
+        card.dataset.label = f.label;
+
+        const media = document.createElement("div");
+        media.className = "gallery-media";
+        if (url) {
+          const img = document.createElement("img");
+          img.src = url;
+          img.alt = f.label;
+          img.draggable = false;
+          media.appendChild(img);
+        } else {
+          const ph = document.createElement("div");
+          ph.className = "gallery-placeholder";
+          ph.textContent = "Rendering preview…";
+          media.appendChild(ph);
+        }
+
+        const badge = document.createElement("span");
+        if (saved) {
+          badge.className = "gallery-badge saved";
+          badge.textContent = `Saved · ${Math.round(saved.dpi)} DPI`;
+        } else if (!f.enabled) {
+          badge.className = "gallery-badge excluded";
+          badge.textContent = "Excluded";
+        } else {
+          badge.className = "gallery-badge preview";
+          badge.textContent = "Live Preview";
+        }
+        media.appendChild(badge);
+
+        const zoomBtn = document.createElement("button");
+        zoomBtn.type = "button";
+        zoomBtn.className = "gallery-zoom-btn";
+        zoomBtn.title = "Inspect large";
+        zoomBtn.textContent = "⤢";
+        zoomBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          state.selectedId = f.id;
+          openLightbox("frames", idx);
+        });
+        media.appendChild(zoomBtn);
+
+        media.addEventListener("click", () => {
+          state.selectedId = f.id;
+          updateGallerySelectionClasses();
+          renderOverlay();
+          renderFrameList();
+          el.btnDeleteFrame.disabled = false;
+          el.inspectorEmpty.hidden = true;
+          el.inspectorBody.hidden = false;
+          syncInspectorFields(f);
+          notifyUserActivity();
+        });
+        media.addEventListener("dblclick", () => {
+          state.selectedId = f.id;
+          openLightbox("frames", idx);
+        });
+
+        const footer = document.createElement("div");
+        footer.className = "gallery-card-footer";
+
+        const head = document.createElement("div");
+        head.className = "gallery-card-head";
+        const title = document.createElement("strong");
+        title.textContent = f.label;
+        const rotSpan = document.createElement("span");
+        rotSpan.className = "gallery-card-meta";
+        rotSpan.textContent = `${f.rotation_deg.toFixed(1)}°`;
+        head.append(title, rotSpan);
+
+        const meta = document.createElement("div");
+        meta.className = "gallery-card-meta";
+        if (saved) {
+          meta.textContent = `${saved.width} × ${saved.height} px · ${saved.path.split(/[/\\]/).pop()}`;
+          meta.title = saved.path;
+        } else {
+          const shortFmt = FORMAT_DIMS[f.format]?.short || "Custom";
+          meta.textContent = `${shortFmt} · ${f.width_mm.toFixed(1)} × ${f.height_mm.toFixed(1)} mm`;
+        }
+
+        const actions = document.createElement("div");
+        actions.className = "gallery-card-actions";
+
+        const incLabel = document.createElement("label");
+        incLabel.className = "toggle-row";
+        const incChk = document.createElement("input");
+        incChk.type = "checkbox";
+        incChk.checked = f.enabled;
+        incChk.addEventListener("click", (e) => e.stopPropagation());
+        incChk.addEventListener("change", () => {
+          f.enabled = incChk.checked;
+          renderUI();
+          notifyUserActivity();
+        });
+        const incText = document.createElement("span");
+        incText.textContent = "Include";
+        incLabel.append(incChk, incText);
+
+        const mkBtn = (label, onClick, titleText) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "btn btn-secondary btn-card";
+          b.textContent = label;
+          if (titleText) b.title = titleText;
+          b.addEventListener("click", (e) => {
+            e.stopPropagation();
+            onClick();
+          });
+          return b;
+        };
+
+        actions.append(
+          incLabel,
+          mkBtn("⟲", () => rotateFrameById(f.id, -90), "Rotate 90° CCW"),
+          mkBtn("⟳", () => rotateFrameById(f.id, 90), "Rotate 90° CW"),
+          mkBtn("180°", () => rotateFrameById(f.id, 180), "Rotate 180°"),
+          mkBtn("Edit Bed", () => {
+            state.selectedId = f.id;
+            setRawBedOpen(true);
+            renderUI();
+          }, "Show this frame on the raw flatbed")
+        );
+
+        footer.append(head, meta, actions);
+        card.append(media, footer);
+        el.frameGallery.appendChild(card);
+      });
+    } else {
+      el.frameGallery.hidden = true;
+      if (savedCount === 0) {
+        el.savedGallery.hidden = true;
+        el.galleryEmpty.hidden = false;
+        el.galleryEmptyTitle.textContent = "No saved outputs yet";
+        el.galleryEmptyDesc.textContent = "Run Fine Scan & Save to inspect full-resolution scanned prints here.";
+        el.btnEmptyOpenBed.hidden = true;
+        el.gallerySummary.textContent = "0 saved outputs";
+        return;
+      }
+
+      el.galleryEmpty.hidden = true;
+      el.savedGallery.hidden = false;
+      el.gallerySummary.textContent = `${savedCount} saved output(s)`;
+      el.savedGallery.innerHTML = "";
+      state.savedHistory.forEach((item, idx) => {
+        const card = document.createElement("article");
+        card.className = "gallery-card";
+
+        const media = document.createElement("div");
+        media.className = "gallery-media";
+        const img = document.createElement("img");
+        img.src = item.thumb_data_url;
+        img.alt = item.label;
+        img.draggable = false;
+        media.appendChild(img);
+
+        const badge = document.createElement("span");
+        badge.className = "gallery-badge saved";
+        badge.textContent = `Saved · ${Math.round(item.dpi)} DPI`;
+        media.appendChild(badge);
+
+        const zoomBtn = document.createElement("button");
+        zoomBtn.type = "button";
+        zoomBtn.className = "gallery-zoom-btn";
+        zoomBtn.title = "Inspect large";
+        zoomBtn.textContent = "⤢";
+        zoomBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openLightbox("saved", idx);
+        });
+        media.appendChild(zoomBtn);
+
+        media.addEventListener("click", () => openLightbox("saved", idx));
+
+        const footer = document.createElement("div");
+        footer.className = "gallery-card-footer";
+        const head = document.createElement("div");
+        head.className = "gallery-card-head";
+        const title = document.createElement("strong");
+        title.textContent = item.label;
+        const dims = document.createElement("span");
+        dims.className = "gallery-card-meta";
+        dims.textContent = `${item.width} × ${item.height} px`;
+        head.append(title, dims);
+
+        const fileMeta = document.createElement("div");
+        fileMeta.className = "gallery-card-meta";
+        fileMeta.textContent = item.path.split(/[/\\]/).pop();
+        fileMeta.title = item.path;
+
+        footer.append(head, fileMeta);
+        card.append(media, footer);
+        el.savedGallery.appendChild(card);
+      });
+    }
+  }
+
   function renderUI() {
     const hasPrescan = Boolean(state.prescan);
     el.btnRedetect.disabled = !hasPrescan;
+    el.btnGalleryRedetect.disabled = !hasPrescan;
     el.btnAddFrame.disabled = !hasPrescan;
     const f = selectedFrame();
     el.btnDeleteFrame.disabled = !f;
@@ -767,17 +1220,17 @@
 
     renderOverlay();
     renderFrameList();
+    renderGallery();
     refreshScanEstimate();
 
     if (f) {
       el.inspectorEmpty.hidden = true;
       el.inspectorBody.hidden = false;
       syncInspectorFields(f);
-      schedulePreview(f, 0);
     } else {
       el.inspectorEmpty.hidden = false;
       el.inspectorBody.hidden = true;
-      el.uprightPreview.removeAttribute("src");
+      el.chinBadge.textContent = "";
     }
   }
 
@@ -789,6 +1242,7 @@
   }
 
   async function init() {
+    setRawBedOpen(false);
     syncColorControls();
     if (window.__TAURI__?.event?.listen) {
       try {
@@ -839,8 +1293,12 @@
       state.prescan = null;
       state.frames = [];
       state.selectedId = null;
+      state.previewUrls.clear();
+      state.savedByFrameId.clear();
       el.bedStage.hidden = true;
       el.emptyState.hidden = false;
+      el.railBedThumb.hidden = true;
+      el.railBedThumb.removeAttribute("src");
       el.bedMeta.textContent = "No prescan yet";
       setStatus(`Connected: ${state.caps.name}`);
       renderUI();
@@ -880,14 +1338,23 @@
       state.prescan = resp;
       state.frames = resp.frames;
       state.selectedId = resp.frames[0]?.id || null;
+      state.previewUrls.clear();
+      state.savedByFrameId.clear();
+      state.activeTab = "frames";
 
       el.prescanImg.src = resp.image_data_url;
+      el.railBedThumb.src = resp.image_data_url;
+      el.railBedThumb.hidden = false;
       el.emptyState.hidden = true;
       el.bedStage.hidden = false;
       const bgLabel = resp.detected_background === "dark_backing" ? "dark backing" : "white lid";
       el.bedMeta.textContent = `${resp.bed_width_mm.toFixed(0)} × ${resp.bed_height_mm.toFixed(0)} mm · ${resp.dpi.toFixed(0)} DPI · ${bgLabel}`;
       setStatus(`Detected ${resp.frames.length} instant frame(s)`);
+      if (resp.frames.length === 0) {
+        setRawBedOpen(true);
+      }
       renderUI();
+      scheduleAllPreviews(0, false);
       ok = true;
     } catch (err) {
       if (isCancelledError(err)) {
@@ -910,16 +1377,56 @@
 
   el.btnPrescan.addEventListener("click", runPrescan);
 
-  el.btnRedetect.addEventListener("click", async () => {
+  async function runRedetect() {
     try {
       const frames = await invoke("redetect_frames", { backgroundMode: el.bgMode.value });
       state.frames = frames;
       state.selectedId = frames[0]?.id || null;
+      state.previewUrls.clear();
+      state.savedByFrameId.clear();
+      state.activeTab = "frames";
       setStatus(`Re-detected ${frames.length} frame(s)`);
       renderUI();
+      scheduleAllPreviews(0, false);
       notifyUserActivity();
     } catch (err) {
       setStatus(`Re-detect failed: ${err}`);
+    }
+  }
+  el.btnRedetect.addEventListener("click", runRedetect);
+  el.btnGalleryRedetect.addEventListener("click", runRedetect);
+
+  el.btnToggleRawBed.addEventListener("click", () => setRawBedOpen(!state.rawBedOpen));
+  el.btnExpandBedRail.addEventListener("click", () => setRawBedOpen(true));
+  el.btnCollapseBed.addEventListener("click", () => setRawBedOpen(false));
+  el.btnEmptyOpenBed.addEventListener("click", () => setRawBedOpen(true));
+  el.btnEditOnBed.addEventListener("click", () => setRawBedOpen(true));
+
+  el.tabFrames.addEventListener("click", () => setActiveTab("frames"));
+  el.tabSaved.addEventListener("click", () => setActiveTab("saved"));
+  el.gallerySize.addEventListener("change", () => {
+    state.gallerySize = el.gallerySize.value;
+    renderGallery();
+  });
+
+  el.btnLbClose.addEventListener("click", () => el.lightboxDialog.close());
+  el.btnLbPrev.addEventListener("click", () => stepLightbox(-1));
+  el.btnLbNext.addEventListener("click", () => stepLightbox(1));
+  el.btnLbRotCcw.addEventListener("click", () => {
+    const f = state.frames[state.lightbox.index];
+    if (f) rotateFrameById(f.id, -90);
+  });
+  el.btnLbRotCw.addEventListener("click", () => {
+    const f = state.frames[state.lightbox.index];
+    if (f) rotateFrameById(f.id, 90);
+  });
+  el.btnLbRot180.addEventListener("click", () => {
+    const f = state.frames[state.lightbox.index];
+    if (f) rotateFrameById(f.id, 180);
+  });
+  el.lightboxDialog.addEventListener("click", (e) => {
+    if (e.target === el.lightboxDialog) {
+      el.lightboxDialog.close();
     }
   });
 
@@ -943,16 +1450,22 @@
     state.frames.push(frame);
     state.selectedId = frame.id;
     renderUI();
+    schedulePreview(frame, 0, true);
     notifyUserActivity();
   });
 
-  el.btnDeleteFrame.addEventListener("click", () => {
+  function deleteSelectedFrame() {
     if (!state.selectedId) return;
-    state.frames = state.frames.filter((f) => f.id !== state.selectedId);
+    const removed = state.selectedId;
+    state.previewUrls.delete(removed);
+    state.savedByFrameId.delete(removed);
+    state.frames = state.frames.filter((f) => f.id !== removed);
     state.selectedId = state.frames[0]?.id || null;
     renderUI();
     notifyUserActivity();
-  });
+  }
+  el.btnDeleteFrame.addEventListener("click", deleteSelectedFrame);
+  el.btnInspectorDelete.addEventListener("click", deleteSelectedFrame);
 
   el.inpEnabled.addEventListener("change", () => {
     const f = selectedFrame();
@@ -979,16 +1492,16 @@
       f.width_mm = spec.w;
       f.height_mm = spec.h;
     }
+    state.savedByFrameId.delete(f.id);
     renderUI();
+    schedulePreview(f, 0, true);
     notifyUserActivity();
   });
 
   function rotateSelected(delta) {
     const f = selectedFrame();
     if (!f) return;
-    f.rotation_deg = normAngle(f.rotation_deg + delta);
-    renderUI();
-    notifyUserActivity();
+    rotateFrameById(f.id, delta);
   }
   el.btnRotCcw.addEventListener("click", () => rotateSelected(-90));
   el.btnRotCw.addEventListener("click", () => rotateSelected(90));
@@ -997,10 +1510,13 @@
   el.inpRot.addEventListener("input", () => {
     const f = selectedFrame();
     if (!f) return;
+    const prevRot = f.rotation_deg;
     f.rotation_deg = Number(el.inpRot.value);
     el.rotValue.textContent = `${f.rotation_deg.toFixed(1)}°`;
-    renderOverlay();
-    schedulePreview(f);
+    if (f.rotation_deg !== prevRot) {
+      renderOverlay();
+      schedulePreview(f, 80, true);
+    }
     notifyUserActivity();
   });
 
@@ -1016,7 +1532,7 @@
       if (Number.isFinite(v)) {
         f[key] = v;
         renderOverlay();
-        schedulePreview(f);
+        schedulePreview(f, 80, true);
         if (key === "height_mm" || key === "width_mm") {
           refreshScanEstimate();
         }
@@ -1034,20 +1550,20 @@
 
   el.inpApplyIcc.addEventListener("change", () => {
     state.adjustments.apply_scanner_icc = el.inpApplyIcc.checked;
-    schedulePreview(selectedFrame(), 0);
+    scheduleAllPreviews(0, true);
     notifyUserActivity();
   });
 
   el.inpAutoLevels.addEventListener("change", () => {
     state.adjustments.auto_levels = el.inpAutoLevels.checked;
     el.inpNeutralizeBorder.disabled = !state.adjustments.auto_levels;
-    schedulePreview(selectedFrame(), 0);
+    scheduleAllPreviews(0, true);
     notifyUserActivity();
   });
 
   el.inpNeutralizeBorder.addEventListener("change", () => {
     state.adjustments.neutralize_white_border = el.inpNeutralizeBorder.checked;
-    schedulePreview(selectedFrame(), 0);
+    scheduleAllPreviews(0, true);
     notifyUserActivity();
   });
 
@@ -1057,7 +1573,7 @@
     state.adjustments.gamma = preset.gamma;
     state.adjustments.curve_points = clonePoints(preset.points);
     syncColorControls();
-    schedulePreview(selectedFrame(), 0);
+    scheduleAllPreviews(0, true);
     notifyUserActivity();
   });
 
@@ -1075,7 +1591,7 @@
     el.inpCurvePreset.value = "custom";
     el.toneCurveSvg.setPointerCapture(e.pointerId);
     renderToneCurve();
-    schedulePreview(selectedFrame());
+    scheduleAllPreviews(90, true);
     notifyUserActivity();
   });
 
@@ -1090,14 +1606,14 @@
     pts[idx][1] = Math.round(Math.max(0, Math.min(1, ny)) * 1000) / 1000;
     el.inpCurvePreset.value = "custom";
     renderToneCurve();
-    schedulePreview(selectedFrame());
+    scheduleAllPreviews(90, true);
   });
 
   function endCurveDrag() {
     if (state.curveDragIdx !== null) {
       state.curveDragIdx = null;
       renderToneCurve();
-      schedulePreview(selectedFrame(), 0);
+      scheduleAllPreviews(0, true);
       notifyUserActivity();
     }
   }
@@ -1109,7 +1625,7 @@
     el.gammaValue.textContent = state.adjustments.gamma.toFixed(2);
     el.inpCurvePreset.value = "custom";
     renderToneCurve();
-    schedulePreview(selectedFrame());
+    scheduleAllPreviews(90, true);
     notifyUserActivity();
   });
 
@@ -1123,7 +1639,7 @@
     }
     el.blackPointValue.textContent = String(Math.round(state.adjustments.black_point));
     renderToneCurve();
-    schedulePreview(selectedFrame());
+    scheduleAllPreviews(90, true);
     notifyUserActivity();
   });
 
@@ -1137,14 +1653,14 @@
     }
     el.whitePointValue.textContent = String(Math.round(state.adjustments.white_point));
     renderToneCurve();
-    schedulePreview(selectedFrame());
+    scheduleAllPreviews(90, true);
     notifyUserActivity();
   });
 
   el.inpSaturation.addEventListener("input", () => {
     state.adjustments.saturation = Number(el.inpSaturation.value);
     el.saturationValue.textContent = formatSigned(state.adjustments.saturation);
-    schedulePreview(selectedFrame());
+    scheduleAllPreviews(90, true);
     notifyUserActivity();
   });
 
@@ -1159,7 +1675,7 @@
     state.adjustments.saturation = 0;
     el.inpCurvePreset.value = "epson_photo";
     syncColorControls();
-    schedulePreview(selectedFrame(), 0);
+    scheduleAllPreviews(0, true);
     notifyUserActivity();
   });
 
@@ -1194,6 +1710,23 @@
 
   el.btnCancel.addEventListener("click", handleCancelAction);
   document.addEventListener("keydown", (e) => {
+    if (el.lightboxDialog.open) {
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        stepLightbox(-1);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        stepLightbox(1);
+      }
+      return;
+    }
+    const tag = e.target?.tagName || "";
+    const inField = tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || e.target?.isContentEditable;
+    if (!inField && (e.key === "b" || e.key === "B")) {
+      e.preventDefault();
+      setRawBedOpen(!state.rawBedOpen);
+      return;
+    }
     if (e.key === "Escape" && (state.activeOp !== null || state.autoScanInterval !== null)) {
       e.preventDefault();
       handleCancelAction();
@@ -1243,21 +1776,14 @@
         adjustments: state.adjustments,
       });
       state.prescanScanned = true;
-      setStatus(`Saved ${res.saved.length} scan(s) from ${res.strips_scanned} pass(es) in ${formatDuration(res.elapsed_sec)}`);
-      el.gallerySummary.textContent = `${res.saved.length} saved · ${res.strips_scanned} strip pass(es)`;
-      el.savedGallery.innerHTML = "";
       for (const item of res.saved) {
-        const card = document.createElement("div");
-        card.className = "saved-card";
-        card.innerHTML = `
-          <img src="${item.thumb_data_url}" alt="${item.label}" />
-          <div class="saved-meta">
-            <strong>${item.label}</strong>
-            <span>${item.width} × ${item.height} px · ${Math.round(item.dpi)} DPI</span>
-            <span title="${item.path}">${item.path.split(/[/\\]/).pop()}</span>
-          </div>
-        `;
-        el.savedGallery.appendChild(card);
+        state.savedByFrameId.set(item.frame_id, item);
+      }
+      state.savedHistory = [...res.saved, ...state.savedHistory];
+      setStatus(`Saved ${res.saved.length} scan(s) from ${res.strips_scanned} pass(es) in ${formatDuration(res.elapsed_sec)}`);
+      renderGallery();
+      if (el.lightboxDialog.open) {
+        renderLightbox();
       }
     } catch (err) {
       if (isCancelledError(err)) {

@@ -92,33 +92,81 @@
       </div>
     </div>
 
-    <main class="workspace">
-      <section class="bed-pane" aria-label="Flatbed Prescan">
-        <div class="pane-bar">
-          <div class="pane-bar-left">
-            <span class="pane-title">Flatbed Prescan</span>
-            <span id="bed-meta" class="meta-pill">No prescan yet</span>
-          </div>
-          <div class="pane-actions">
-            <button id="btn-redetect" class="btn btn-small btn-secondary" type="button" disabled>Re-detect</button>
-            <button id="btn-add-frame" class="btn btn-small btn-secondary" type="button" disabled>Add Frame</button>
-            <button id="btn-delete-frame" class="btn btn-small btn-danger" type="button" disabled>Delete</button>
-          </div>
-        </div>
+    <main id="workspace" class="workspace">
+      <section id="bed-pane" class="bed-pane collapsed" aria-label="Raw Flatbed Prescan">
+        <button id="btn-expand-bed-rail" class="bed-rail" type="button" aria-expanded="false" aria-controls="bed-drawer-content" title="Show Raw Flatbed Preview (B)">
+          <span class="bed-rail-chevron" aria-hidden="true">›</span>
+          <span class="bed-rail-label">Raw Bed</span>
+          <span id="rail-frame-count" class="rail-badge">0</span>
+          <img id="rail-bed-thumb" class="rail-bed-thumb" alt="" hidden />
+        </button>
 
-        <div id="bed-viewport" class="bed-viewport">
-          <div id="empty-state" class="empty-state">
-            <h2>Load a flatbed or press Prescan</h2>
-            <p>Select a virtual flatbed preset, open a real flatbed scan file, or connect your Epson V600 over USB.</p>
+        <div id="bed-drawer-content" class="bed-drawer-content">
+          <div class="pane-bar">
+            <div class="pane-bar-left">
+              <span class="pane-title">Raw Flatbed</span>
+              <span id="bed-meta" class="meta-pill">No prescan yet</span>
+            </div>
+            <div class="pane-actions">
+              <button id="btn-redetect" class="btn btn-small btn-secondary" type="button" disabled>Re-detect</button>
+              <button id="btn-add-frame" class="btn btn-small btn-secondary" type="button" disabled>Add Frame</button>
+              <button id="btn-delete-frame" class="btn btn-small btn-danger" type="button" disabled>Delete</button>
+              <button id="btn-collapse-bed" class="btn btn-small btn-secondary" type="button" title="Hide Raw Bed (B)">‹ Hide</button>
+            </div>
           </div>
-          <div id="bed-stage" class="bed-stage" hidden>
-            <img id="prescan-img" alt="Flatbed prescan" draggable="false" />
-            <svg id="overlay-svg" class="overlay-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+
+          <div id="bed-viewport" class="bed-viewport">
+            <div id="empty-state" class="empty-state">
+              <h2>Load a flatbed or press Prescan</h2>
+              <p>Select a virtual flatbed preset, open a real flatbed scan file, or connect your Epson scanner over USB.</p>
+            </div>
+            <div id="bed-stage" class="bed-stage" hidden>
+              <img id="prescan-img" alt="Flatbed prescan" draggable="false" />
+              <svg id="overlay-svg" class="overlay-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+            </div>
           </div>
         </div>
       </section>
 
-      <aside class="inspector" aria-label="Frame Inspector">
+      <section id="gallery-pane" class="gallery-pane" aria-label="Frame and Output Gallery">
+        <div class="pane-bar">
+          <div class="pane-bar-left">
+            <button id="btn-toggle-raw-bed" class="btn btn-small btn-secondary" type="button" aria-expanded="false" aria-controls="bed-pane">Show Raw Bed</button>
+            <div class="view-tabs" role="tablist" aria-label="Gallery view">
+              <button id="tab-frames" class="tab-btn active" type="button" role="tab" aria-selected="true">
+                Frames <span id="tab-frames-count" class="tab-count">0</span>
+              </button>
+              <button id="tab-saved" class="tab-btn" type="button" role="tab" aria-selected="false">
+                Saved Outputs <span id="tab-saved-count" class="tab-count">0</span>
+              </button>
+            </div>
+            <span id="gallery-summary" class="meta-pill">No prescan yet</span>
+          </div>
+          <div class="pane-actions">
+            <label class="inline-select">
+              <span>Size</span>
+              <select id="gallery-size" aria-label="Gallery preview size">
+                <option value="large" selected>Large</option>
+                <option value="medium">Medium</option>
+                <option value="spotlight">Spotlight</option>
+              </select>
+            </label>
+            <button id="btn-gallery-redetect" class="btn btn-small btn-secondary" type="button" disabled>Re-detect</button>
+          </div>
+        </div>
+
+        <div id="gallery-viewport" class="gallery-viewport">
+          <div id="gallery-empty" class="empty-state">
+            <h2 id="gallery-empty-title">Load a flatbed or press Prescan</h2>
+            <p id="gallery-empty-desc">Detected frames and scanned instant prints appear here as large upright previews. Expand Raw Bed on the left anytime to adjust crop boxes directly on the flatbed.</p>
+            <button id="btn-empty-open-bed" class="btn btn-secondary" type="button" hidden>Open Raw Bed</button>
+          </div>
+          <div id="frame-gallery" class="gallery-grid size-large" hidden></div>
+          <div id="saved-gallery" class="gallery-grid size-large" hidden></div>
+        </div>
+      </section>
+
+      <aside class="inspector" aria-label="Inspector">
         <div class="pane-bar">
           <span class="pane-title">Global Output</span>
           <button id="btn-reset-color" class="btn btn-small btn-secondary" type="button">Reset</button>
@@ -197,20 +245,15 @@
 
         <div class="pane-bar">
           <span class="pane-title">Frame Inspector</span>
-          <span id="frame-count" class="meta-pill">0 frames</span>
+          <div class="pane-bar-left">
+            <span id="chin-badge" class="badge-muted"></span>
+            <span id="frame-count" class="meta-pill">0 frames</span>
+          </div>
         </div>
 
         <div id="frame-list" class="frame-list"></div>
 
         <div id="inspector-body" class="inspector-body" hidden>
-          <div class="preview-card">
-            <img id="upright-preview" alt="Upright rectified preview" />
-            <div class="preview-caption">
-              <span id="preview-badge">Full Instant Frame</span>
-              <span id="chin-badge" class="badge-muted"></span>
-            </div>
-          </div>
-
           <div class="control-row">
             <label class="toggle-row">
               <input id="inp-enabled" type="checkbox" checked />
@@ -280,21 +323,40 @@
             <span>Filename Prefix</span>
             <input id="inp-prefix" type="text" value="instant" />
           </label>
+
+          <div class="btn-row-2">
+            <button id="btn-edit-on-bed" class="btn btn-small btn-secondary" type="button">Edit on Raw Bed</button>
+            <button id="btn-inspector-delete" class="btn btn-small btn-danger" type="button">Delete Frame</button>
+          </div>
         </div>
 
         <div id="inspector-empty" class="inspector-empty">
-          Select a detected frame on the flatbed to adjust upright orientation, format, and trim.
+          Select a frame card in the gallery to adjust upright orientation, format, and trim.
         </div>
       </aside>
     </main>
 
-    <footer class="gallery-bar" aria-label="Saved Scans">
-      <div class="gallery-header">
-        <span class="pane-title">Saved Scans</span>
-        <span id="gallery-summary" class="meta-pill">No exports yet</span>
+    <dialog id="lightbox-dialog" class="lightbox-dialog" aria-label="Image inspection lightbox">
+      <div class="lightbox-shell">
+        <div class="lightbox-bar">
+          <div class="lightbox-meta">
+            <strong id="lightbox-title"></strong>
+            <span id="lightbox-subtitle" class="meta-pill"></span>
+          </div>
+          <div class="lightbox-actions">
+            <button id="btn-lb-rot-ccw" class="btn btn-small btn-secondary" type="button">⟲ 90°</button>
+            <button id="btn-lb-rot-cw" class="btn btn-small btn-secondary" type="button">⟳ 90°</button>
+            <button id="btn-lb-rot-180" class="btn btn-small btn-secondary" type="button">180°</button>
+            <button id="btn-lb-prev" class="btn btn-small btn-secondary" type="button" title="Previous (←)">‹ Prev</button>
+            <button id="btn-lb-next" class="btn btn-small btn-secondary" type="button" title="Next (→)">Next ›</button>
+            <button id="btn-lb-close" class="btn btn-small btn-secondary" type="button" title="Close (Esc)">✕</button>
+          </div>
+        </div>
+        <div class="lightbox-stage">
+          <img id="lightbox-img" alt="Full inspection preview" />
+        </div>
       </div>
-      <div id="saved-gallery" class="saved-gallery"></div>
-    </footer>
+    </dialog>
   </div>
 
   <script src="js/app.js"></script>

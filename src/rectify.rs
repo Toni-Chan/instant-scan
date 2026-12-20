@@ -134,14 +134,17 @@ pub fn preview_frame_upright_adjusted(
     let out_w_mm = (frame.width_mm - 2.0 * frame.trim_mm).max(5.0);
     let out_h_mm = (frame.height_mm - 2.0 * frame.trim_mm).max(5.0);
     let max_mm = out_w_mm.max(out_h_mm);
-    let target_dpi = ((max_dim.max(64) as f64) / (max_mm / MM_PER_INCH)).clamp(30.0, 150.0);
-    let scaled_prescan = if (prescan.dpi - target_dpi).abs() > 15.0 {
-        prescan.resample_to_dpi(target_dpi)
+    let max_dpi = prescan.dpi.clamp(30.0, 220.0);
+    let target_dpi = ((max_dim.max(64) as f64) / (max_mm / MM_PER_INCH)).clamp(30.0, max_dpi);
+    let resampled;
+    let source = if prescan.dpi > target_dpi + 15.0 {
+        resampled = prescan.resample_to_dpi(target_dpi);
+        &resampled
     } else {
-        prescan.clone()
+        prescan
     };
     let mut rectified = rectify_frame(
-        &scaled_prescan,
+        source,
         frame,
         &RectifyOptions {
             refine_edges: false,
