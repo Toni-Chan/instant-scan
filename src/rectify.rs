@@ -112,6 +112,9 @@ pub fn rectify_frame_cancellable(
     };
 
     out_img.icc_profile = fine_scan.icc_profile.clone();
+    if refined.output_rotation_deg != 0 {
+        out_img = out_img.rotate_cw_90_deg(refined.output_rotation_deg);
+    }
     Ok(out_img)
 }
 
@@ -814,6 +817,7 @@ mod tests {
             width_mm: spec.outer_w_mm,
             height_mm: spec.outer_h_mm,
             rotation_deg: truth.rotation_deg + 2.3,
+            output_rotation_deg: 0,
             trim_mm: 0.0,
             enabled: true,
             confidence: 1.0,
@@ -890,6 +894,7 @@ mod tests {
             width_mm: spec.outer_w_mm,
             height_mm: spec.outer_h_mm,
             rotation_deg: 2.2,
+            output_rotation_deg: 0,
             trim_mm: 0.0,
             enabled: true,
             confidence: 1.0,
@@ -902,5 +907,47 @@ mod tests {
             "expected inner photo rotation near 0.0°, got {:.3}°",
             frame.rotation_deg
         );
+    }
+
+    #[test]
+    fn output_rotation_90_swaps_instax_wide_to_vertical() {
+        let mut scanner = VirtualFlatbedScanner::from_preset(VirtualBedPreset::DarkMixed);
+        let prescan = scanner.prescan(150).unwrap();
+        let truth = preset_ground_truth(VirtualBedPreset::DarkMixed)
+            .into_iter()
+            .find(|p| p.format == InstantFormat::InstaxWide)
+            .unwrap();
+        let spec = truth.format.spec().unwrap();
+
+        let mut frame = DetectedFrame {
+            id: "wide".into(),
+            label: "Instax Wide".into(),
+            format: truth.format,
+            center_x_mm: truth.center_x_mm,
+            center_y_mm: truth.center_y_mm,
+            width_mm: spec.outer_w_mm,
+            height_mm: spec.outer_h_mm,
+            rotation_deg: truth.rotation_deg,
+            output_rotation_deg: 0,
+            trim_mm: 0.0,
+            enabled: true,
+            confidence: 1.0,
+            chin_confidence: 1.0,
+        };
+
+        let horiz = rectify_frame(&prescan, &frame, &RectifyOptions::default()).unwrap();
+        assert!(horiz.width > horiz.height, "canonical Instax Wide should be landscape");
+
+        frame.output_rotation_deg = 90;
+        let vert = rectify_frame(&prescan, &frame, &RectifyOptions::default()).unwrap();
+        assert!(vert.height > vert.width, "90° rotated Instax Wide should be vertical");
+        assert_eq!(vert.width, horiz.height);
+        assert_eq!(vert.height, horiz.width);
+
+        // Verify the bottom chin of the canonical print rotated +90° CW moved to the left edge.
+        let left_mid = vert.pixel_rgb_f32(10, vert.height as i32 / 2);
+        let bot_mid = horiz.pixel_rgb_f32(horiz.width as i32 / 2, horiz.height as i32 - 11);
+        let diff = rgb_dist_f32(left_mid, bot_mid);
+        assert!(diff < 3.0, "expected chin to move to left edge after +90° CW (diff={diff:.2})");
     }
 }

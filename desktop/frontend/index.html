@@ -241,6 +241,60 @@
             <input id="inp-auto-delay" type="number" min="3" max="120" step="1" value="10" aria-label="Auto fine scan delay in seconds" />
             <span class="auto-scan-unit">s idle</span>
           </div>
+
+          <details id="film-angles-details" class="film-angles-details" open>
+            <summary class="film-angles-summary">
+              <span>Film Default Angles</span>
+              <span id="film-angles-badge" class="meta-pill">All 0°</span>
+            </summary>
+            <div class="film-angles-grid">
+              <label class="film-angle-row">
+                <span>Polaroid 600</span>
+                <select data-format-angle="polaroid_600" aria-label="Default output angle for Polaroid 600">
+                  <option value="0" selected>0° Upright</option>
+                  <option value="90">+90° CW (Vert · chin L)</option>
+                  <option value="-90">-90° CCW (Vert · chin R)</option>
+                  <option value="180">180° Upside down</option>
+                </select>
+              </label>
+              <label class="film-angle-row">
+                <span>Polaroid Go</span>
+                <select data-format-angle="polaroid_go" aria-label="Default output angle for Polaroid Go">
+                  <option value="0" selected>0° Upright</option>
+                  <option value="90">+90° CW (Vert · chin L)</option>
+                  <option value="-90">-90° CCW (Vert · chin R)</option>
+                  <option value="180">180° Upside down</option>
+                </select>
+              </label>
+              <label class="film-angle-row">
+                <span>Instax Mini</span>
+                <select data-format-angle="instax_mini" aria-label="Default output angle for Instax Mini">
+                  <option value="0" selected>0° Upright</option>
+                  <option value="90">+90° CW (Vert · chin L)</option>
+                  <option value="-90">-90° CCW (Vert · chin R)</option>
+                  <option value="180">180° Upside down</option>
+                </select>
+              </label>
+              <label class="film-angle-row">
+                <span>Instax Square</span>
+                <select data-format-angle="instax_square" aria-label="Default output angle for Instax Square">
+                  <option value="0" selected>0° Upright</option>
+                  <option value="90">+90° CW (Vert · chin L)</option>
+                  <option value="-90">-90° CCW (Vert · chin R)</option>
+                  <option value="180">180° Upside down</option>
+                </select>
+              </label>
+              <label class="film-angle-row">
+                <span>Instax Wide</span>
+                <select data-format-angle="instax_wide" aria-label="Default output angle for Instax Wide">
+                  <option value="0" selected>0° Upright</option>
+                  <option value="90">+90° CW (Vert · chin L)</option>
+                  <option value="-90">-90° CCW (Vert · chin R)</option>
+                  <option value="180">180° Upside down</option>
+                </select>
+              </label>
+            </div>
+          </details>
         </section>
 
         <div class="pane-bar">
@@ -279,18 +333,24 @@
           </label>
 
           <div class="control-stack">
-            <span>Quick Upright Rotate</span>
+            <div class="slider-header">
+              <span>Output Orientation</span>
+              <span id="out-rot-value" class="slider-value">0°</span>
+            </div>
             <div class="btn-row">
               <button id="btn-rot-ccw" class="btn btn-small btn-secondary" type="button">⟲ 90°</button>
               <button id="btn-rot-cw" class="btn btn-small btn-secondary" type="button">⟳ 90°</button>
               <button id="btn-rot-180" class="btn btn-small btn-secondary" type="button">180°</button>
             </div>
-            <button id="btn-auto-level" class="btn btn-small btn-secondary" type="button" title="Align perfectly level to inner picture edges">Auto-Level to Picture</button>
+            <div class="btn-row-2">
+              <button id="btn-flip-bed-180" class="btn btn-small btn-secondary" type="button" title="Flip detected chin direction on flatbed">Flip Chin 180°</button>
+              <button id="btn-auto-level" class="btn btn-small btn-secondary" type="button" title="Align perfectly level to inner picture edges">Auto-Level to Picture</button>
+            </div>
           </div>
 
           <div class="control-stack">
             <div class="slider-header">
-              <span>Rotation Angle</span>
+              <span>Bed Angle</span>
               <span id="rot-value">0.0°</span>
             </div>
             <input id="inp-rot" type="range" min="-180" max="180" step="0.1" value="0" />

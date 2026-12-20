@@ -52,6 +52,10 @@ pub struct DetectedFrame {
     /// Clockwise angle (degrees in `(-180, 180]`) of the print on the flatbed relative to upright.
     /// Rotating the print by `-rotation_deg` makes it upright with the thick chin at the bottom.
     pub rotation_deg: f64,
+    /// Post-rectification cardinal output rotation in degrees (`0`, `90`, `-90`, or `180`).
+    /// Applied losslessly after cropping & leveling so the flatbed crop box stays canonical.
+    #[serde(default)]
+    pub output_rotation_deg: i16,
     /// Optional trim offset in mm (positive trims inward, negative adds bleed).
     pub trim_mm: f64,
     pub enabled: bool,
@@ -241,6 +245,7 @@ pub fn detect_frames(prescan: &ScanImage, opts: &DetectOptions) -> DetectionResu
                     width_mm: m.spec.outer_w_mm,
                     height_mm: m.spec.outer_h_mm,
                     rotation_deg: normalize_angle_deg(best_angle),
+                    output_rotation_deg: 0,
                     trim_mm: 0.0,
                     enabled: true,
                     confidence: conf,
@@ -278,6 +283,7 @@ pub fn detect_frames(prescan: &ScanImage, opts: &DetectOptions) -> DetectionResu
                     width_mm: obb.width_mm,
                     height_mm: obb.height_mm,
                     rotation_deg: normalize_angle_deg(obb.angle_deg),
+                    output_rotation_deg: 0,
                     trim_mm: 0.0,
                     enabled: true,
                     confidence: 0.35,
@@ -536,6 +542,7 @@ fn expand_inner_window_to_frame(
                 width_mm: spec.outer_w_mm,
                 height_mm: spec.outer_h_mm,
                 rotation_deg: normalize_angle_deg(angle),
+                output_rotation_deg: 0,
                 trim_mm: 0.0,
                 enabled: true,
                 confidence: 0.8,

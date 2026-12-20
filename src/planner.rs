@@ -248,6 +248,7 @@ mod tests {
             width_mm: 88.9,
             height_mm: 107.95,
             rotation_deg: 0.0,
+            output_rotation_deg: 0,
             trim_mm: 0.0,
             enabled: true,
             confidence: 1.0,

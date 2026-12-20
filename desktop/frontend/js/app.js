@@ -55,6 +55,9 @@
       curve_points: [[0, 0], [1, 1]],
       saturation: 0,
     },
+    formatDefaultAngles: {},
+    saveSettingsTimer: null,
+    settingsLoaded: false,
     autoScanEnabled: true,
     autoScanDelaySec: 10,
     autoScanRemainingSec: 0,
@@ -124,9 +127,13 @@
     btnRotCcw: document.getElementById("btn-rot-ccw"),
     btnRotCw: document.getElementById("btn-rot-cw"),
     btnRot180: document.getElementById("btn-rot-180"),
+    btnFlipBed180: document.getElementById("btn-flip-bed-180"),
     btnAutoLevel: document.getElementById("btn-auto-level"),
+    outRotValue: document.getElementById("out-rot-value"),
     inpRot: document.getElementById("inp-rot"),
     rotValue: document.getElementById("rot-value"),
+    filmAnglesBadge: document.getElementById("film-angles-badge"),
+    formatAngleSelects: Array.from(document.querySelectorAll("[data-format-angle]")),
     inpW: document.getElementById("inp-w"),
     inpH: document.getElementById("inp-h"),
     inpTrim: document.getElementById("inp-trim"),
@@ -455,6 +462,137 @@
     el.btnToggleRawBed.textContent = state.rawBedOpen ? "Hide Raw Bed" : "Show Raw Bed";
   }
 
+  function normCardinalDeg(deg) {
+    const raw = Number(deg) || 0;
+    const steps = (Math.floor(((((raw % 360) + 360) % 360) + 45) / 90)) % 4;
+    if (steps === 1) return 90;
+    if (steps === 2) return 180;
+    if (steps === 3) return -90;
+    return 0;
+  }
+
+  function formatCardinalLabel(deg) {
+    const d = normCardinalDeg(deg);
+    if (d === 90) return "+90° CW";
+    if (d === -90) return "-90° CCW";
+    if (d === 180) return "180°";
+    return "0°";
+  }
+
+  function syncFilmAnglesUI() {
+    let customCount = 0;
+    for (const sel of el.formatAngleSelects) {
+      const fmt = sel.dataset.formatAngle;
+      const deg = normCardinalDeg(state.formatDefaultAngles[fmt] || 0);
+      sel.value = String(deg);
+      if (deg !== 0) customCount += 1;
+    }
+    if (el.filmAnglesBadge) {
+      el.filmAnglesBadge.textContent = customCount === 0 ? "All 0°" : `${customCount} custom`;
+    }
+  }
+
+  function collectSettingsPayload() {
+    const angles = {};
+    for (const [k, v] of Object.entries(state.formatDefaultAngles)) {
+      const d = normCardinalDeg(v);
+      if (d !== 0) angles[k] = d;
+    }
+    return {
+      prescan_dpi: Number(el.prescanDpi.value) || 100,
+      background_mode: el.bgMode.value || "auto",
+      fine_dpi: Number(el.fineDpi.value) || 300,
+      bit_depth: Number(el.bitDepth.value) || 8,
+      export_format: el.exportFormat.value || "tiff",
+      output_dir: state.outputDir || null,
+      pass_mode: el.inpPassMode.value || "smart",
+      prefix: el.inpPrefix.value.trim() || "instant",
+      curve_preset: el.inpCurvePreset.value || "epson_photo",
+      adjustments: {
+        ...state.adjustments,
+        curve_points: clonePoints(state.adjustments.curve_points),
+      },
+      auto_scan_enabled: Boolean(state.autoScanEnabled),
+      auto_scan_delay_sec: Math.max(3, Math.min(120, Math.round(Number(state.autoScanDelaySec) || 10))),
+      gallery_size: state.gallerySize || "large",
+      format_default_angles: angles,
+    };
+  }
+
+  function scheduleSaveSettings(delayMs = 250) {
+    if (!state.settingsLoaded) return;
+    clearTimeout(state.saveSettingsTimer);
+    state.saveSettingsTimer = setTimeout(async () => {
+      state.saveSettingsTimer = null;
+      try {
+        await invoke("save_settings", { settings: collectSettingsPayload() });
+      } catch (err) {
+        console.warn("save_settings failed:", err);
+      }
+    }, delayMs);
+  }
+
+  function applyLoadedSettings(s) {
+    if (!s) return;
+    const setSelectIfValid = (sel, val) => {
+      if (val == null) return;
+      const str = String(val);
+      if (Array.from(sel.options).some((o) => o.value === str)) {
+        sel.value = str;
+      }
+    };
+    setSelectIfValid(el.prescanDpi, s.prescan_dpi);
+    setSelectIfValid(el.bgMode, s.background_mode);
+    setSelectIfValid(el.fineDpi, s.fine_dpi);
+    setSelectIfValid(el.bitDepth, s.bit_depth);
+    setSelectIfValid(el.exportFormat, s.export_format);
+    setSelectIfValid(el.inpPassMode, s.pass_mode);
+    if (typeof s.prefix === "string" && s.prefix.trim()) {
+      el.inpPrefix.value = s.prefix;
+    }
+    if (s.output_dir) {
+      updateOutputDirLabel(s.output_dir);
+    }
+    if (s.gallery_size) {
+      setSelectIfValid(el.gallerySize, s.gallery_size);
+      state.gallerySize = el.gallerySize.value;
+    }
+    if (typeof s.auto_scan_enabled === "boolean") {
+      state.autoScanEnabled = s.auto_scan_enabled;
+      el.inpAutoScan.checked = s.auto_scan_enabled;
+    }
+    if (Number.isFinite(Number(s.auto_scan_delay_sec))) {
+      state.autoScanDelaySec = Math.max(3, Math.min(120, Math.round(Number(s.auto_scan_delay_sec))));
+      el.inpAutoDelay.value = String(state.autoScanDelaySec);
+    }
+    if (s.adjustments) {
+      state.adjustments = {
+        apply_scanner_icc: s.adjustments.apply_scanner_icc !== false,
+        auto_levels: Boolean(s.adjustments.auto_levels),
+        neutralize_white_border: Boolean(s.adjustments.neutralize_white_border),
+        black_point: Number.isFinite(Number(s.adjustments.black_point)) ? Number(s.adjustments.black_point) : 0,
+        white_point: Number.isFinite(Number(s.adjustments.white_point)) ? Number(s.adjustments.white_point) : 255,
+        gamma: Number.isFinite(Number(s.adjustments.gamma)) ? Number(s.adjustments.gamma) : 1.22,
+        curve_points: Array.isArray(s.adjustments.curve_points) && s.adjustments.curve_points.length >= 2
+          ? clonePoints(s.adjustments.curve_points)
+          : [[0, 0], [1, 1]],
+        saturation: Number.isFinite(Number(s.adjustments.saturation)) ? Number(s.adjustments.saturation) : 0,
+      };
+    }
+    if (s.curve_preset) {
+      setSelectIfValid(el.inpCurvePreset, s.curve_preset);
+    }
+    state.formatDefaultAngles = {};
+    if (s.format_default_angles && typeof s.format_default_angles === "object") {
+      for (const [k, v] of Object.entries(s.format_default_angles)) {
+        const d = normCardinalDeg(v);
+        if (d !== 0) state.formatDefaultAngles[k] = d;
+      }
+    }
+    syncColorControls();
+    syncFilmAnglesUI();
+  }
+
   function removeCurvePoint(idx) {
     const pts = state.adjustments.curve_points;
     if (pts.length <= 2 || idx <= 0 || idx >= pts.length - 1) return;
@@ -462,6 +600,7 @@
     el.inpCurvePreset.value = "custom";
     renderToneCurve();
     scheduleAllPreviews(0, true);
+    scheduleSaveSettings(250);
     notifyUserActivity();
   }
 
@@ -719,6 +858,9 @@
     el.inpEnabled.checked = f.enabled;
     el.inpLabel.value = f.label;
     el.inpFormat.value = f.format;
+    if (el.outRotValue) {
+      el.outRotValue.textContent = formatCardinalLabel(f.output_rotation_deg || 0);
+    }
     el.inpRot.value = f.rotation_deg.toFixed(1);
     el.rotValue.textContent = `${f.rotation_deg.toFixed(1)}°`;
     el.inpW.value = f.width_mm.toFixed(1);
@@ -885,7 +1027,7 @@
   function rotateFrameById(frameId, delta) {
     const f = state.frames.find((x) => x.id === frameId);
     if (!f) return;
-    f.rotation_deg = normAngle(f.rotation_deg + delta);
+    f.output_rotation_deg = normCardinalDeg((f.output_rotation_deg || 0) + delta);
     state.selectedId = f.id;
     state.savedByFrameId.delete(f.id);
     renderUI();
@@ -948,7 +1090,7 @@
       el.lightboxTitle.textContent = f.label;
       el.lightboxSubtitle.textContent = saved
         ? `Saved · ${saved.width} × ${saved.height} px · ${Math.round(saved.dpi)} DPI`
-        : `${FORMAT_DIMS[f.format]?.short || "Custom"} · ${f.width_mm.toFixed(1)} × ${f.height_mm.toFixed(1)} mm · ${f.rotation_deg.toFixed(1)}°`;
+        : `${FORMAT_DIMS[f.format]?.short || "Custom"} · ${f.width_mm.toFixed(1)} × ${f.height_mm.toFixed(1)} mm · bed ${f.rotation_deg.toFixed(1)}°${f.output_rotation_deg ? ` · out ${formatCardinalLabel(f.output_rotation_deg)}` : ""}`;
       if (url) el.lightboxImg.src = url;
       else el.lightboxImg.removeAttribute("src");
     } else {
@@ -1081,7 +1223,10 @@
         title.textContent = f.label;
         const rotSpan = document.createElement("span");
         rotSpan.className = "gallery-card-meta";
-        rotSpan.textContent = `${f.rotation_deg.toFixed(1)}°`;
+        const outDeg = normCardinalDeg(f.output_rotation_deg || 0);
+        rotSpan.textContent = outDeg !== 0
+          ? `out ${outDeg > 0 ? "+" : ""}${outDeg}° · ${f.rotation_deg.toFixed(1)}°`
+          : `${f.rotation_deg.toFixed(1)}°`;
         head.append(title, rotSpan);
 
         const meta = document.createElement("div");
@@ -1257,12 +1402,16 @@
       }
     }
     try {
-      const [scanners, defaultDir] = await Promise.all([
+      const [scanners, defaultDir, savedSettings] = await Promise.all([
         invoke("list_scanners"),
         invoke("get_default_output_dir"),
+        invoke("load_settings").catch(() => null),
       ]);
       state.scanners = scanners;
       updateOutputDirLabel(defaultDir);
+      applyLoadedSettings(savedSettings);
+      state.settingsLoaded = true;
+      renderGallery();
 
       el.scannerSelect.innerHTML = "";
       for (const s of scanners) {
@@ -1408,6 +1557,7 @@
   el.gallerySize.addEventListener("change", () => {
     state.gallerySize = el.gallerySize.value;
     renderGallery();
+    scheduleSaveSettings(0);
   });
 
   el.btnLbClose.addEventListener("click", () => el.lightboxDialog.close());
@@ -1443,6 +1593,7 @@
       width_mm: 88.9,
       height_mm: 107.95,
       rotation_deg: 0,
+      output_rotation_deg: normCardinalDeg(state.formatDefaultAngles.polaroid_600 || 0),
       trim_mm: 0,
       enabled: true,
       confidence: 1.0,
@@ -1493,6 +1644,7 @@
       f.width_mm = spec.w;
       f.height_mm = spec.h;
     }
+    f.output_rotation_deg = normCardinalDeg(state.formatDefaultAngles[f.format] || 0);
     state.savedByFrameId.delete(f.id);
     renderUI();
     schedulePreview(f, 0, true);
@@ -1507,6 +1659,15 @@
   el.btnRotCcw.addEventListener("click", () => rotateSelected(-90));
   el.btnRotCw.addEventListener("click", () => rotateSelected(90));
   el.btnRot180.addEventListener("click", () => rotateSelected(180));
+  el.btnFlipBed180.addEventListener("click", () => {
+    const f = selectedFrame();
+    if (!f) return;
+    f.rotation_deg = normAngle(f.rotation_deg + 180);
+    state.savedByFrameId.delete(f.id);
+    renderUI();
+    schedulePreview(f, 0, true);
+    notifyUserActivity();
+  });
   el.btnAutoLevel.addEventListener("click", async () => {
     const f = selectedFrame();
     if (!f || !state.prescan) return;
@@ -1569,6 +1730,7 @@
   el.inpApplyIcc.addEventListener("change", () => {
     state.adjustments.apply_scanner_icc = el.inpApplyIcc.checked;
     scheduleAllPreviews(0, true);
+    scheduleSaveSettings(0);
     notifyUserActivity();
   });
 
@@ -1576,12 +1738,14 @@
     state.adjustments.auto_levels = el.inpAutoLevels.checked;
     el.inpNeutralizeBorder.disabled = !state.adjustments.auto_levels;
     scheduleAllPreviews(0, true);
+    scheduleSaveSettings(0);
     notifyUserActivity();
   });
 
   el.inpNeutralizeBorder.addEventListener("change", () => {
     state.adjustments.neutralize_white_border = el.inpNeutralizeBorder.checked;
     scheduleAllPreviews(0, true);
+    scheduleSaveSettings(0);
     notifyUserActivity();
   });
 
@@ -1592,6 +1756,7 @@
     state.adjustments.curve_points = clonePoints(preset.points);
     syncColorControls();
     scheduleAllPreviews(0, true);
+    scheduleSaveSettings(0);
     notifyUserActivity();
   });
 
@@ -1632,6 +1797,7 @@
       state.curveDragIdx = null;
       renderToneCurve();
       scheduleAllPreviews(0, true);
+      scheduleSaveSettings(250);
       notifyUserActivity();
     }
   }
@@ -1644,6 +1810,7 @@
     el.inpCurvePreset.value = "custom";
     renderToneCurve();
     scheduleAllPreviews(90, true);
+    scheduleSaveSettings(250);
     notifyUserActivity();
   });
 
@@ -1658,6 +1825,7 @@
     el.blackPointValue.textContent = String(Math.round(state.adjustments.black_point));
     renderToneCurve();
     scheduleAllPreviews(90, true);
+    scheduleSaveSettings(250);
     notifyUserActivity();
   });
 
@@ -1672,6 +1840,7 @@
     el.whitePointValue.textContent = String(Math.round(state.adjustments.white_point));
     renderToneCurve();
     scheduleAllPreviews(90, true);
+    scheduleSaveSettings(250);
     notifyUserActivity();
   });
 
@@ -1679,6 +1848,7 @@
     state.adjustments.saturation = Number(el.inpSaturation.value);
     el.saturationValue.textContent = formatSigned(state.adjustments.saturation);
     scheduleAllPreviews(90, true);
+    scheduleSaveSettings(250);
     notifyUserActivity();
   });
 
@@ -1694,18 +1864,59 @@
     el.inpCurvePreset.value = "epson_photo";
     syncColorControls();
     scheduleAllPreviews(0, true);
+    scheduleSaveSettings(0);
     notifyUserActivity();
   });
 
-  for (const ctrl of [el.fineDpi, el.bitDepth, el.exportFormat, el.inpPassMode, el.inpPrefix]) {
+  for (const sel of el.formatAngleSelects) {
+    sel.addEventListener("change", () => {
+      const fmt = sel.dataset.formatAngle;
+      const deg = normCardinalDeg(sel.value);
+      if (deg === 0) {
+        delete state.formatDefaultAngles[fmt];
+      } else {
+        state.formatDefaultAngles[fmt] = deg;
+      }
+      syncFilmAnglesUI();
+      scheduleSaveSettings(0);
+
+      let updatedAny = false;
+      for (const f of state.frames) {
+        if (f.format === fmt) {
+          f.output_rotation_deg = deg;
+          state.savedByFrameId.delete(f.id);
+          updatedAny = true;
+        }
+      }
+      if (updatedAny) {
+        renderUI();
+        for (const f of state.frames) {
+          if (f.format === fmt) {
+            schedulePreview(f, 0, true);
+          }
+        }
+        if (el.lightboxDialog.open && state.lightbox.mode === "frames") {
+          renderLightbox();
+        }
+      }
+      setStatus(`Default angle for ${FORMAT_DIMS[fmt]?.short || fmt}: ${formatCardinalLabel(deg)}`);
+      notifyUserActivity();
+    });
+  }
+
+  for (const ctrl of [el.prescanDpi, el.bgMode, el.fineDpi, el.bitDepth, el.exportFormat, el.inpPassMode, el.inpPrefix]) {
     ctrl.addEventListener("change", () => {
       if (ctrl === el.fineDpi || ctrl === el.inpPassMode) {
         refreshScanEstimate();
       }
+      scheduleSaveSettings(0);
       notifyUserActivity();
     });
   }
-  el.inpPrefix.addEventListener("input", notifyUserActivity);
+  el.inpPrefix.addEventListener("input", () => {
+    scheduleSaveSettings(300);
+    notifyUserActivity();
+  });
 
   async function handleCancelAction() {
     if (state.activeOp !== null) {
@@ -1753,6 +1964,7 @@
 
   el.inpAutoScan.addEventListener("change", () => {
     state.autoScanEnabled = el.inpAutoScan.checked;
+    scheduleSaveSettings(0);
     if (state.autoScanEnabled) {
       state.autoScanDismissed = false;
       resetAutoScanTimer();
@@ -1766,6 +1978,7 @@
       const parsed = Math.round(Number(el.inpAutoDelay.value));
       if (Number.isFinite(parsed)) {
         state.autoScanDelaySec = Math.max(3, Math.min(120, parsed));
+        scheduleSaveSettings(250);
         if (state.autoScanInterval !== null) {
           resetAutoScanTimer();
         }

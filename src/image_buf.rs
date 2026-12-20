@@ -299,6 +299,66 @@ impl ScanImage {
         }
     }
 
+    /// Exact lossless cardinal clockwise rotation (`0`, `90`, `180`, `-90`/`270` degrees).
+    pub fn rotate_cw_90_deg(&self, deg: i16) -> Self {
+        let steps = (((deg as i32).rem_euclid(360) + 45) / 90) % 4;
+        if steps == 0 {
+            return self.clone();
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let (new_w, new_h) = if steps == 2 { (w, h) } else { (h, w) };
+
+        let pixels = match &self.pixels {
+            ImagePixels::Rgb8(src) => {
+                let mut dst = vec![0u8; new_w * new_h * 3];
+                for sy in 0..h {
+                    for sx in 0..w {
+                        let (dx, dy) = match steps {
+                            1 => (h - 1 - sy, sx),
+                            2 => (w - 1 - sx, h - 1 - sy),
+                            _ => (sy, w - 1 - sx),
+                        };
+                        let si = (sy * w + sx) * 3;
+                        let di = (dy * new_w + dx) * 3;
+                        dst[di] = src[si];
+                        dst[di + 1] = src[si + 1];
+                        dst[di + 2] = src[si + 2];
+                    }
+                }
+                ImagePixels::Rgb8(dst)
+            }
+            ImagePixels::Rgb16(src) => {
+                let mut dst = vec![0u16; new_w * new_h * 3];
+                for sy in 0..h {
+                    for sx in 0..w {
+                        let (dx, dy) = match steps {
+                            1 => (h - 1 - sy, sx),
+                            2 => (w - 1 - sx, h - 1 - sy),
+                            _ => (sy, w - 1 - sx),
+                        };
+                        let si = (sy * w + sx) * 3;
+                        let di = (dy * new_w + dx) * 3;
+                        dst[di] = src[si];
+                        dst[di + 1] = src[si + 1];
+                        dst[di + 2] = src[si + 2];
+                    }
+                }
+                ImagePixels::Rgb16(dst)
+            }
+        };
+
+        Self {
+            width: new_w as u32,
+            height: new_h as u32,
+            dpi: self.dpi,
+            origin_mm: (0.0, 0.0),
+            bit_depth: self.bit_depth,
+            pixels,
+            icc_profile: self.icc_profile.clone(),
+        }
+    }
+
     /// Encode a downscaled preview as a PNG data URL (`data:image/png;base64,...`).
     pub fn encode_png_data_url(&self, max_dim: u32) -> Result<String, ScanError> {
         let mut img = self.to_rgb8_image();

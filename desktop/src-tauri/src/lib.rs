@@ -7,7 +7,7 @@ use instant_scan_core::scanner::virtual_bed::VirtualFlatbedScanner;
 use instant_scan_core::{
     align_frame_to_inner_window, apply_color_adjustments, detect_frames, discover_scanners,
     estimate_fine_scan, open_scanner, plan_fine_scans_for_mode, preview_frame_upright_adjusted,
-    rectify_frame_cancellable, save_scan_image, BackendKind, BackgroundMode, BitDepth,
+    rectify_frame_cancellable, save_scan_image, AppSettings, BackendKind, BackgroundMode, BitDepth,
     ColorAdjustments, DetectOptions, DetectedBackground, DetectedFrame, ExportFormat,
     ExportOptions, FineScanEstimate, FlatbedScanner, RectifyOptions, ScanError, ScanImage,
     ScanPassMode, ScanProgress, ScanRequest, ScannerCapabilities, ScannerDescriptor,
@@ -24,20 +24,29 @@ struct AppState {
     prescan: Option<ScanImage>,
     frames: Vec<DetectedFrame>,
     output_dir: PathBuf,
+    settings: AppSettings,
     last_sec_per_mm_300: Option<f64>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
-        let default_dir = std::env::var("HOME")
+        let settings = AppSettings::load_default();
+        let fallback_dir = std::env::var("HOME")
             .map(|h| PathBuf::from(h).join("Pictures").join("InstantScans"))
             .unwrap_or_else(|_| PathBuf::from("./instant-scans"));
+        let output_dir = settings
+            .output_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or(fallback_dir);
         Self {
             scanner: None,
             caps: None,
             prescan: None,
             frames: Vec::new(),
-            output_dir: default_dir,
+            output_dir,
+            settings,
             last_sec_per_mm_300: None,
         }
     }
@@ -309,13 +318,16 @@ async fn run_prescan(
                 eta_sec: Some(0.8),
             },
         );
-        let det = detect_frames(
+        let mut det = detect_frames(
             &prescan,
             &DetectOptions {
                 background_mode: bg_mode,
                 ..Default::default()
             },
         );
+        for f in &mut det.frames {
+            f.output_rotation_deg = guard.settings.default_angle_for(f.format);
+        }
         if token.load(Ordering::Acquire) {
             return Err(CANCELLED_ERR.to_string());
         }
@@ -368,13 +380,16 @@ fn redetect_frames(
         .prescan
         .as_ref()
         .ok_or_else(|| "no prescan available — run Prescan first".to_string())?;
-    let det = detect_frames(
+    let mut det = detect_frames(
         prescan,
         &DetectOptions {
             background_mode: parse_bg_mode(&background_mode),
             ..Default::default()
         },
     );
+    for f in &mut det.frames {
+        f.output_rotation_deg = guard.settings.default_angle_for(f.format);
+    }
     guard.frames = det.frames.clone();
     Ok(det.frames)
 }
@@ -409,6 +424,33 @@ fn auto_level_frame(
 }
 
 #[tauri::command]
+fn load_settings(state: tauri::State<'_, SharedAppState>) -> Result<AppSettings, String> {
+    let guard = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
+    let mut s = guard.settings.clone();
+    if s.output_dir.as_deref().map(|v| v.trim().is_empty()).unwrap_or(true) {
+        s.output_dir = Some(guard.output_dir.display().to_string());
+    }
+    Ok(s)
+}
+
+#[tauri::command]
+fn save_settings(
+    mut settings: AppSettings,
+    state: tauri::State<'_, SharedAppState>,
+) -> Result<(), String> {
+    settings.normalize_all_angles();
+    settings.adjustments = settings.adjustments.clamped();
+    let mut guard = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
+    if let Some(dir) = settings.output_dir.as_deref().filter(|v| !v.trim().is_empty()) {
+        guard.output_dir = PathBuf::from(dir);
+    }
+    guard.settings = settings.clone();
+    drop(guard);
+    settings.save_default().map_err(map_scan_err)?;
+    Ok(())
+}
+
+#[tauri::command]
 fn pick_output_dir(state: tauri::State<'_, SharedAppState>) -> Result<Option<String>, String> {
     let chosen = rfd::FileDialog::new()
         .set_title("Choose folder for saved instant scans")
@@ -417,6 +459,8 @@ fn pick_output_dir(state: tauri::State<'_, SharedAppState>) -> Result<Option<Str
         let s = dir.display().to_string();
         if let Ok(mut guard) = state.0.lock() {
             guard.output_dir = dir;
+            guard.settings.output_dir = Some(s.clone());
+            let _ = guard.settings.save_default();
         }
         Ok(Some(s))
     } else {
@@ -694,6 +738,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_scanners,
             get_default_output_dir,
+            load_settings,
+            save_settings,
             cancel_operation,
             connect_scanner,
             load_virtual_bed_file,

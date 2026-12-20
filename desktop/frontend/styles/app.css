@@ -947,6 +947,62 @@ select:focus, input:focus {
   white-space: nowrap;
 }
 
+.film-angles-details {
+  padding-top: 6px;
+  border-top: 1px solid rgba(43, 48, 62, 0.65);
+}
+
+.film-angles-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+  user-select: none;
+}
+
+.film-angles-summary::-webkit-details-marker {
+  display: none;
+}
+
+.film-angles-summary > span:first-child::before {
+  content: "▸ ";
+  color: var(--accent);
+}
+
+.film-angles-details[open] .film-angles-summary > span:first-child::before {
+  content: "▾ ";
+}
+
+.film-angles-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.film-angle-row {
+  display: grid;
+  grid-template-columns: 88px 1fr;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.film-angle-row select {
+  width: 100%;
+  min-width: 0;
+  padding: 3px 6px;
+  font-size: 11px;
+}
+
 .frame-list {
   display: flex;
   flex-wrap: wrap;

@@ -8,6 +8,7 @@ pub mod image_buf;
 pub mod planner;
 pub mod rectify;
 pub mod scanner;
+pub mod settings;
 
 pub use adjust::{apply_color_adjustments, ColorAdjustments};
 pub use icc::{apply_scanner_icc_to_srgb, ScannerIccTransform};
@@ -36,3 +37,4 @@ pub use scanner::{
     discover_scanners, open_scanner, BackendKind, FlatbedScanner, ScanProgress, ScanRectMm,
     ScanRequest, ScannerCapabilities, ScannerDescriptor,
 };
+pub use settings::{normalize_cardinal_deg, AppSettings};

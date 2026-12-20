@@ -6,10 +6,10 @@ use std::time::Instant;
 
 use instant_scan_core::adjust::preset_curve_points;
 use instant_scan_core::{
-    apply_color_adjustments, detect_frames, estimate_fine_scan, open_scanner,
-    plan_fine_scans_for_mode, rectify_frame, save_scan_image, BackendKind, BackgroundMode,
-    BitDepth, ColorAdjustments, DetectOptions, ExportFormat, ExportOptions, FlatbedScanner,
-    RectifyOptions, ScanPassMode, ScanRequest,
+    apply_color_adjustments, detect_frames, estimate_fine_scan, normalize_cardinal_deg,
+    open_scanner, plan_fine_scans_for_mode, rectify_frame, save_scan_image, BackendKind,
+    BackgroundMode, BitDepth, ColorAdjustments, DetectOptions, ExportFormat, ExportOptions,
+    FlatbedScanner, InstantFormat, RectifyOptions, ScanPassMode, ScanRequest,
 };
 
 struct CliArgs {
@@ -33,6 +33,7 @@ struct CliArgs {
     neutralize_white_border: bool,
     black_point: f32,
     white_point: f32,
+    format_angles: std::collections::HashMap<InstantFormat, i16>,
 }
 
 fn parse_curve_spec(spec: &str) -> Result<Vec<[f32; 2]>, String> {
@@ -88,6 +89,7 @@ fn parse_args() -> Result<CliArgs, String> {
         neutralize_white_border: false,
         black_point: 0.0,
         white_point: 255.0,
+        format_angles: std::collections::HashMap::new(),
     };
 
     let mut it = std::env::args().skip(1);
@@ -179,6 +181,29 @@ fn parse_args() -> Result<CliArgs, String> {
                     .map_err(|_| "invalid --saturation (expected -100..100)".to_string())?
                     .clamp(-100.0, 100.0);
             }
+            "--format-angle" => {
+                let raw = need_val()?;
+                let Some((fmt_s, deg_s)) = raw.split_once('=') else {
+                    return Err(format!(
+                        "invalid --format-angle '{raw}' (expected FMT=DEG, e.g. instax_wide=90)"
+                    ));
+                };
+                let Some(fmt) = InstantFormat::from_id(&fmt_s.trim().to_ascii_lowercase()) else {
+                    return Err(format!(
+                        "unknown film format '{fmt_s}' (use polaroid_600|polaroid_go|instax_mini|instax_square|instax_wide)"
+                    ));
+                };
+                let deg = deg_s
+                    .trim()
+                    .parse::<i16>()
+                    .map_err(|_| format!("invalid angle '{deg_s}' in --format-angle"))?;
+                let norm = normalize_cardinal_deg(deg);
+                if norm == 0 {
+                    args.format_angles.remove(&fmt);
+                } else {
+                    args.format_angles.insert(fmt, norm);
+                }
+            }
             other => return Err(format!("unknown flag: {other}")),
         }
     }
@@ -213,7 +238,9 @@ OPTIONS:
     --curve <PRESET|PTS>    linear | polaroid | s-curve | shadow-lift | x:y,...
     --saturation <VAL>      Global output saturation, -100..100 (default: 0)
     --pass-mode <MODE>      smart | single | per-frame (default: smart)
-    --no-merge-strips       Alias for --pass-mode per-frame"
+    --no-merge-strips       Alias for --pass-mode per-frame
+    --format-angle <F=DEG>  Default output angle per film (0|90|-90|180), repeatable
+                            e.g. --format-angle instax_wide=90"
     );
 }
 
@@ -268,13 +295,18 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let det = detect_frames(
+    let mut det = detect_frames(
         &prescan,
         &DetectOptions {
             background_mode: args.background,
             ..Default::default()
         },
     );
+    for f in &mut det.frames {
+        if let Some(&deg) = args.format_angles.get(&f.format) {
+            f.output_rotation_deg = deg;
+        }
+    }
     println!(
         "Detected background: {:?} (RGB {:.0},{:.0},{:.0}) — {} frame(s)",
         det.background,
@@ -284,12 +316,17 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         det.frames.len()
     );
     println!(
-        "{:<10} {:<15} {:>14} {:>14} {:>9} {:>7} {:>6}",
-        "ID", "Format", "Center (mm)", "Size (mm)", "Rot (deg)", "Conf", "Chin"
+        "{:<10} {:<15} {:>14} {:>14} {:>9} {:>6} {:>7} {:>6}",
+        "ID", "Format", "Center (mm)", "Size (mm)", "Rot (deg)", "Out", "Conf", "Chin"
     );
     for f in &det.frames {
+        let out_str = if f.output_rotation_deg == 0 {
+            "0°".to_string()
+        } else {
+            format!("{:+}°", f.output_rotation_deg)
+        };
         println!(
-            "{:<10} {:<15} {:>6.1},{:>6.1} {:>6.1}x{:>6.1} {:>9.2} {:>7.2} {:>6.2}",
+            "{:<10} {:<15} {:>6.1},{:>6.1} {:>6.1}x{:>6.1} {:>9.2} {:>6} {:>7.2} {:>6.2}",
             f.id,
             f.format.id(),
             f.center_x_mm,
@@ -297,6 +334,7 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             f.width_mm,
             f.height_mm,
             f.rotation_deg,
+            out_str,
             f.confidence,
             f.chin_confidence
         );
