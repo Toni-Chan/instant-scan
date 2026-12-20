@@ -1,18 +1,22 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use instant_scan_core::scanner::virtual_bed::VirtualFlatbedScanner;
 use instant_scan_core::{
-    apply_color_adjustments, detect_frames, discover_scanners, open_scanner, plan_fine_scans,
-    preview_frame_upright_adjusted, rectify_frame_cancellable, save_scan_image, BackgroundMode,
-    BitDepth, ColorAdjustments, DetectOptions, DetectedBackground, DetectedFrame, ExportFormat,
-    ExportOptions, FlatbedScanner, RectifyOptions, ScanError, ScanImage, ScanRequest,
+    apply_color_adjustments, detect_frames, discover_scanners, estimate_fine_scan, open_scanner,
+    plan_fine_scans_for_mode, preview_frame_upright_adjusted, rectify_frame_cancellable,
+    save_scan_image, BackendKind, BackgroundMode, BitDepth, ColorAdjustments, DetectOptions,
+    DetectedBackground, DetectedFrame, ExportFormat, ExportOptions, FineScanEstimate,
+    FlatbedScanner, RectifyOptions, ScanError, ScanImage, ScanPassMode, ScanProgress, ScanRequest,
     ScannerCapabilities, ScannerDescriptor,
 };
 use serde::Serialize;
+use tauri::{Emitter, Manager};
 
 const CANCELLED_ERR: &str = "CANCELLED";
+const PROGRESS_EVENT: &str = "scan-progress";
 
 struct AppState {
     scanner: Option<Box<dyn FlatbedScanner>>,
@@ -20,6 +24,7 @@ struct AppState {
     prescan: Option<ScanImage>,
     frames: Vec<DetectedFrame>,
     output_dir: PathBuf,
+    last_sec_per_mm_300: Option<f64>,
 }
 
 impl Default for AppState {
@@ -33,6 +38,7 @@ impl Default for AppState {
             prescan: None,
             frames: Vec::new(),
             output_dir: default_dir,
+            last_sec_per_mm_300: None,
         }
     }
 }
@@ -89,6 +95,7 @@ struct SavedScanRecord {
 #[derive(Serialize)]
 struct FineScanResponse {
     strips_scanned: usize,
+    elapsed_sec: f64,
     saved: Vec<SavedScanRecord>,
 }
 
@@ -105,6 +112,10 @@ fn map_scan_err(err: ScanError) -> String {
         ScanError::Cancelled => CANCELLED_ERR.to_string(),
         other => other.to_string(),
     }
+}
+
+fn emit_progress(app: &tauri::AppHandle, p: ScanProgress) {
+    let _ = app.emit(PROGRESS_EVENT, p);
 }
 
 #[tauri::command]
@@ -142,6 +153,7 @@ fn connect_scanner(
     guard.caps = Some(caps.clone());
     guard.prescan = None;
     guard.frames.clear();
+    guard.last_sec_per_mm_300 = None;
     guard.scanner = Some(scanner);
     Ok(caps)
 }
@@ -170,14 +182,44 @@ fn load_virtual_bed_file(
     guard.caps = Some(caps.clone());
     guard.prescan = None;
     guard.frames.clear();
+    guard.last_sec_per_mm_300 = None;
     guard.scanner = Some(Box::new(scanner));
     Ok(Some(caps))
+}
+
+#[tauri::command]
+fn estimate_fine_scan_time(
+    frames: Vec<DetectedFrame>,
+    fine_dpi: u32,
+    pass_mode: String,
+    state: tauri::State<'_, SharedAppState>,
+) -> Result<FineScanEstimate, String> {
+    let guard = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
+    let Some(caps) = guard.caps.as_ref() else {
+        return Ok(FineScanEstimate {
+            passes: 0,
+            frame_count: 0,
+            total_height_mm: 0.0,
+            estimated_sec: 0.0,
+        });
+    };
+    let mode = ScanPassMode::from_name(&pass_mode);
+    let strips =
+        plan_fine_scans_for_mode(&frames, caps.bed_width_mm, caps.bed_height_mm, 3.0, fine_dpi, mode);
+    let is_virtual = caps.backend == BackendKind::VirtualFlatbed;
+    Ok(estimate_fine_scan(
+        &strips,
+        fine_dpi,
+        is_virtual,
+        guard.last_sec_per_mm_300,
+    ))
 }
 
 #[tauri::command]
 async fn run_prescan(
     dpi: u32,
     background_mode: String,
+    app: tauri::AppHandle,
     state: tauri::State<'_, SharedAppState>,
     cancel: tauri::State<'_, CancelController>,
 ) -> Result<PrescanResponse, String> {
@@ -186,6 +228,7 @@ async fn run_prescan(
     let bg_mode = parse_bg_mode(&background_mode);
 
     tauri::async_runtime::spawn_blocking(move || -> Result<PrescanResponse, String> {
+        let t0 = Instant::now();
         let mut guard = shared.lock().map_err(|_| "state lock poisoned".to_string())?;
         if token.load(Ordering::Acquire) {
             return Err(CANCELLED_ERR.to_string());
@@ -195,12 +238,77 @@ async fn run_prescan(
             .as_mut()
             .ok_or_else(|| "no scanner connected".to_string())?;
         let caps = scanner.capabilities();
+        let is_virtual = caps.backend == BackendKind::VirtualFlatbed;
+
+        emit_progress(
+            &app,
+            ScanProgress {
+                phase: "calibrating".into(),
+                fraction: 0.0,
+                message: "Calibrating scanner…".into(),
+                elapsed_sec: 0.0,
+                eta_sec: Some(if is_virtual { 0.5 } else { 16.0 }),
+            },
+        );
+
+        let mut scan_started: Option<Instant> = None;
         let prescan = scanner
-            .prescan_cancellable(dpi, &token)
+            .prescan_with_progress(dpi, &token, &mut |f| {
+                if f > 0.0 && scan_started.is_none() {
+                    scan_started = Some(Instant::now());
+                }
+                let elapsed = t0.elapsed().as_secs_f64();
+                let eta_sec = if f >= 0.04 {
+                    let s_el = scan_started
+                        .map(|s| s.elapsed().as_secs_f64())
+                        .unwrap_or(elapsed);
+                    Some((s_el * ((1.0 - f) / f) as f64) + 1.0)
+                } else {
+                    Some(if is_virtual { 0.5 } else { 16.0 - elapsed.min(10.0) })
+                };
+                let pct = (f * 100.0).round() as u32;
+                emit_progress(
+                    &app,
+                    ScanProgress {
+                        phase: if f <= 0.0 {
+                            "calibrating".into()
+                        } else {
+                            "scanning".into()
+                        },
+                        fraction: 0.05 + 0.85 * f.clamp(0.0, 1.0),
+                        message: if f <= 0.0 {
+                            "Calibrating scanner…".into()
+                        } else {
+                            format!("Prescanning… {pct}%")
+                        },
+                        elapsed_sec: elapsed,
+                        eta_sec,
+                    },
+                );
+            })
             .map_err(map_scan_err)?;
+
+        if !is_virtual && caps.bed_height_mm > 10.0 {
+            let scan_secs = scan_started
+                .map(|s| s.elapsed().as_secs_f64())
+                .unwrap_or_else(|| t0.elapsed().as_secs_f64());
+            let measured = ((scan_secs - 5.5).max(3.0)) / caps.bed_height_mm;
+            guard.last_sec_per_mm_300 = Some(measured.clamp(0.015, 0.12));
+        }
+
         if token.load(Ordering::Acquire) {
             return Err(CANCELLED_ERR.to_string());
         }
+        emit_progress(
+            &app,
+            ScanProgress {
+                phase: "detecting".into(),
+                fraction: 0.92,
+                message: "Detecting instant frames…".into(),
+                elapsed_sec: t0.elapsed().as_secs_f64(),
+                eta_sec: Some(0.8),
+            },
+        );
         let det = detect_frames(
             &prescan,
             &DetectOptions {
@@ -233,6 +341,17 @@ async fn run_prescan(
         // Only commit state after the full prescan, detection, and encoding complete.
         guard.prescan = Some(prescan);
         guard.frames = det.frames;
+
+        emit_progress(
+            &app,
+            ScanProgress {
+                phase: "done".into(),
+                fraction: 1.0,
+                message: "Prescan complete".into(),
+                elapsed_sec: t0.elapsed().as_secs_f64(),
+                eta_sec: Some(0.0),
+            },
+        );
         Ok(resp)
     })
     .await
@@ -272,8 +391,7 @@ fn preview_frame(
         .as_ref()
         .ok_or_else(|| "no prescan available".to_string())?;
     let adj = adjustments.unwrap_or_default();
-    preview_frame_upright_adjusted(prescan, &frame, 420, &adj)
-        .map_err(map_scan_err)
+    preview_frame_upright_adjusted(prescan, &frame, 420, &adj).map_err(map_scan_err)
 }
 
 #[tauri::command]
@@ -302,7 +420,9 @@ async fn fine_scan_and_save(
     output_dir: String,
     prefix: String,
     merge_strips: bool,
+    pass_mode: Option<String>,
     adjustments: Option<ColorAdjustments>,
+    app: tauri::AppHandle,
     state: tauri::State<'_, SharedAppState>,
     cancel: tauri::State<'_, CancelController>,
 ) -> Result<FineScanResponse, String> {
@@ -310,39 +430,81 @@ async fn fine_scan_and_save(
     let export_fmt = ExportFormat::from_name(&format).map_err(map_scan_err)?;
     let out_dir = PathBuf::from(output_dir);
     let adj = adjustments.unwrap_or_default().clamped();
+    let mode = match pass_mode.as_deref() {
+        Some(m) => ScanPassMode::from_name(m),
+        None => {
+            if merge_strips {
+                ScanPassMode::Smart
+            } else {
+                ScanPassMode::PerFrame
+            }
+        }
+    };
     let shared = Arc::clone(&state.0);
     let token = cancel.begin_operation();
 
     tauri::async_runtime::spawn_blocking(move || -> Result<FineScanResponse, String> {
+        let t0 = Instant::now();
         let mut guard = shared.lock().map_err(|_| "state lock poisoned".to_string())?;
         if token.load(Ordering::Acquire) {
             return Err(CANCELLED_ERR.to_string());
         }
         guard.output_dir = out_dir.clone();
         guard.frames = frames.clone();
+        let sec_per_mm_300 = guard.last_sec_per_mm_300;
 
         let scanner = guard
             .scanner
             .as_mut()
             .ok_or_else(|| "no scanner connected".to_string())?;
         let caps = scanner.capabilities();
+        let is_virtual = caps.backend == BackendKind::VirtualFlatbed;
 
-        let strips =
-            plan_fine_scans(&frames, caps.bed_width_mm, caps.bed_height_mm, 3.0, merge_strips);
+        let strips = plan_fine_scans_for_mode(
+            &frames,
+            caps.bed_width_mm,
+            caps.bed_height_mm,
+            3.0,
+            fine_dpi,
+            mode,
+        );
         if strips.is_empty() {
             return Err("no enabled frames to scan".to_string());
         }
-
+        let est = estimate_fine_scan(&strips, fine_dpi, is_virtual, sec_per_mm_300);
+        let total_height_mm = est.total_height_mm.max(1.0);
+        let total_frames = est.frame_count.max(1);
+        let total_strips = strips.len();
         let rectify_opts = RectifyOptions::default();
 
         // Stage 1: complete all scanning, rectification, and adjustments in memory first.
-        let mut ready: Vec<(DetectedFrame, ScanImage)> = Vec::with_capacity(frames.len());
-        for strip in &strips {
+        let mut ready: Vec<(DetectedFrame, ScanImage)> = Vec::with_capacity(total_frames);
+        let mut done_height_mm = 0.0f64;
+        let mut rectified_count = 0usize;
+
+        for (s_idx, strip) in strips.iter().enumerate() {
             if token.load(Ordering::Acquire) {
                 return Err(CANCELLED_ERR.to_string());
             }
+            let strip_weight = strip.rect_mm.height_mm / total_height_mm;
+            let base_frac = (done_height_mm / total_height_mm) * 0.84;
+            let strip_est = estimate_fine_scan(
+                std::slice::from_ref(strip),
+                fine_dpi,
+                is_virtual,
+                sec_per_mm_300,
+            )
+            .estimated_sec;
+            let remaining_strips_est = if s_idx + 1 < total_strips {
+                estimate_fine_scan(&strips[s_idx + 1..], fine_dpi, is_virtual, sec_per_mm_300)
+                    .estimated_sec
+            } else {
+                0.0
+            };
+
+            let mut strip_started: Option<Instant> = None;
             let region = scanner
-                .scan_region_cancellable(
+                .scan_region_with_progress(
                     &ScanRequest {
                         rect_mm: strip.rect_mm,
                         dpi: fine_dpi,
@@ -350,13 +512,62 @@ async fn fine_scan_and_save(
                         preview: false,
                     },
                     &token,
+                    &mut |f| {
+                        if f > 0.0 && strip_started.is_none() {
+                            strip_started = Some(Instant::now());
+                        }
+                        let elapsed = t0.elapsed().as_secs_f64();
+                        let strip_eta = if f >= 0.04 {
+                            let s_el = strip_started
+                                .map(|s| s.elapsed().as_secs_f64())
+                                .unwrap_or(elapsed);
+                            s_el * ((1.0 - f) / f) as f64
+                        } else {
+                            strip_est
+                        };
+                        let total_eta = strip_eta + remaining_strips_est + (total_frames as f64 * 0.45);
+                        let overall = (base_frac + strip_weight * 0.84 * f as f64).clamp(0.0, 0.84) as f32;
+                        let pct = (f * 100.0).round() as u32;
+                        emit_progress(
+                            &app,
+                            ScanProgress {
+                                phase: if f <= 0.0 {
+                                    "calibrating".into()
+                                } else {
+                                    "scanning".into()
+                                },
+                                fraction: overall,
+                                message: if f <= 0.0 {
+                                    format!("Calibrating pass {}/{total_strips}…", s_idx + 1)
+                                } else {
+                                    format!("Scanning pass {}/{total_strips}… {pct}%", s_idx + 1)
+                                },
+                                elapsed_sec: elapsed,
+                                eta_sec: Some(total_eta.max(0.0)),
+                            },
+                        );
+                    },
                 )
                 .map_err(map_scan_err)?;
+
+            done_height_mm += strip.rect_mm.height_mm;
 
             for &fi in &strip.frame_indices {
                 if token.load(Ordering::Acquire) {
                     return Err(CANCELLED_ERR.to_string());
                 }
+                rectified_count += 1;
+                let frac = 0.84 + 0.12 * (rectified_count as f32 / total_frames as f32);
+                emit_progress(
+                    &app,
+                    ScanProgress {
+                        phase: "rectifying".into(),
+                        fraction: frac,
+                        message: format!("Rectifying & applying tone curve ({rectified_count}/{total_frames})…"),
+                        elapsed_sec: t0.elapsed().as_secs_f64(),
+                        eta_sec: Some(((total_frames - rectified_count) as f64 * 0.45).max(0.1)),
+                    },
+                );
                 let frame = &frames[fi];
                 let mut rectified = rectify_frame_cancellable(&region, frame, &rectify_opts, &token)
                     .map_err(map_scan_err)?;
@@ -388,11 +599,21 @@ async fn fine_scan_and_save(
             }
         };
 
-        for (frame, rectified) in &ready {
+        for (i, (frame, rectified)) in ready.iter().enumerate() {
             if token.load(Ordering::Acquire) {
                 rollback(&written_paths);
                 return Err(CANCELLED_ERR.to_string());
             }
+            emit_progress(
+                &app,
+                ScanProgress {
+                    phase: "saving".into(),
+                    fraction: 0.96 + 0.04 * (i as f32 / ready.len().max(1) as f32),
+                    message: format!("Saving {}/{}…", i + 1, ready.len()),
+                    elapsed_sec: t0.elapsed().as_secs_f64(),
+                    eta_sec: Some(0.2),
+                },
+            );
             let path = match save_scan_image(rectified, frame.format, &export_opts, seq) {
                 Ok(p) => p,
                 Err(e) => {
@@ -430,8 +651,21 @@ async fn fine_scan_and_save(
             return Err(CANCELLED_ERR.to_string());
         }
 
+        let elapsed_sec = t0.elapsed().as_secs_f64();
+        emit_progress(
+            &app,
+            ScanProgress {
+                phase: "done".into(),
+                fraction: 1.0,
+                message: format!("Saved {} file(s) in {:.1}s", saved.len(), elapsed_sec),
+                elapsed_sec,
+                eta_sec: Some(0.0),
+            },
+        );
+
         Ok(FineScanResponse {
             strips_scanned: strips.len(),
+            elapsed_sec,
             saved,
         })
     })
@@ -449,12 +683,27 @@ pub fn run() {
             cancel_operation,
             connect_scanner,
             load_virtual_bed_file,
+            estimate_fine_scan_time,
             run_prescan,
             redetect_frames,
             preview_frame,
             pick_output_dir,
             fine_scan_and_save,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Instant Scan desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building Instant Scan desktop application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(cancel) = app_handle.try_state::<CancelController>() {
+                    cancel.cancel_current();
+                }
+                if let Some(shared) = app_handle.try_state::<SharedAppState>() {
+                    if let Ok(mut guard) = shared.0.try_lock() {
+                        if let Some(mut scanner) = guard.scanner.take() {
+                            let _ = scanner.close();
+                        }
+                    }
+                }
+            }
+        });
 }

@@ -1,11 +1,15 @@
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use instant_scan_core::adjust::preset_curve_points;
 use instant_scan_core::{
-    apply_color_adjustments, detect_frames, open_scanner, plan_fine_scans, rectify_frame,
-    save_scan_image, BackgroundMode, BitDepth, ColorAdjustments, DetectOptions, ExportFormat,
-    ExportOptions, FlatbedScanner, RectifyOptions, ScanRequest,
+    apply_color_adjustments, detect_frames, estimate_fine_scan, open_scanner,
+    plan_fine_scans_for_mode, rectify_frame, save_scan_image, BackendKind, BackgroundMode,
+    BitDepth, ColorAdjustments, DetectOptions, ExportFormat, ExportOptions, FlatbedScanner,
+    RectifyOptions, ScanPassMode, ScanRequest,
 };
 
 struct CliArgs {
@@ -19,7 +23,7 @@ struct CliArgs {
     out_dir: PathBuf,
     prefix: String,
     background: BackgroundMode,
-    merge_strips: bool,
+    pass_mode: ScanPassMode,
     gamma: f32,
     curve_spec: String,
     curve_points: Vec<[f32; 2]>,
@@ -74,7 +78,7 @@ fn parse_args() -> Result<CliArgs, String> {
         out_dir: PathBuf::from("./instant-scans"),
         prefix: "instant".to_string(),
         background: BackgroundMode::Auto,
-        merge_strips: true,
+        pass_mode: ScanPassMode::Smart,
         gamma: 1.22,
         curve_spec: "linear".to_string(),
         curve_points: vec![[0.0, 0.0], [1.0, 1.0]],
@@ -133,7 +137,16 @@ fn parse_args() -> Result<CliArgs, String> {
                     other => return Err(format!("unknown --background: {other}")),
                 };
             }
-            "--no-merge-strips" => args.merge_strips = false,
+            "--no-merge-strips" => args.pass_mode = ScanPassMode::PerFrame,
+            "--pass-mode" => {
+                let m = need_val()?;
+                args.pass_mode = match m.trim().to_ascii_lowercase().as_str() {
+                    "smart" => ScanPassMode::Smart,
+                    "single" | "single_pass" | "single-pass" => ScanPassMode::SinglePass,
+                    "per_frame" | "per-frame" | "individual" => ScanPassMode::PerFrame,
+                    other => return Err(format!("unknown --pass-mode: {other}")),
+                };
+            }
             "--no-icc" => args.apply_scanner_icc = false,
             "--no-auto-levels" => args.auto_levels = false,
             "--neutralize-border" => args.neutralize_white_border = true,
@@ -199,7 +212,8 @@ OPTIONS:
     --gamma <0.40..2.50>    Midtone gamma lift (default: 1.22)
     --curve <PRESET|PTS>    linear | polaroid | s-curve | shadow-lift | x:y,...
     --saturation <VAL>      Global output saturation, -100..100 (default: 0)
-    --no-merge-strips       Scan each frame separately instead of merging Y-overlapping strips"
+    --pass-mode <MODE>      smart | single | per-frame (default: smart)
+    --no-merge-strips       Alias for --pass-mode per-frame"
     );
 }
 
@@ -221,8 +235,39 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         caps.name, caps.bed_width_mm, caps.bed_height_mm
     );
 
+    let never_cancel = AtomicBool::new(false);
+    let is_virtual = caps.backend == BackendKind::VirtualFlatbed;
+
     println!("Prescanning at {} DPI...", args.prescan_dpi);
-    let prescan = scanner.prescan(args.prescan_dpi)?;
+    let pre_t0 = Instant::now();
+    let mut pre_scan_started: Option<Instant> = None;
+    let prescan = scanner.prescan_with_progress(args.prescan_dpi, &never_cancel, &mut |f| {
+        if f > 0.0 && pre_scan_started.is_none() {
+            pre_scan_started = Some(Instant::now());
+        }
+        let pct = (f * 100.0).round() as u32;
+        if f >= 0.04 {
+            let s_el = pre_scan_started
+                .map(|s| s.elapsed().as_secs_f64())
+                .unwrap_or_else(|| pre_t0.elapsed().as_secs_f64());
+            let eta = s_el * ((1.0 - f) / f) as f64;
+            print!("\r  Prescan: {pct:3}% (~{eta:.0}s left)   ");
+        } else {
+            print!("\r  Prescan: calibrating...       ");
+        }
+        let _ = std::io::stdout().flush();
+    })?;
+    let pre_elapsed = pre_t0.elapsed().as_secs_f64();
+    println!("\r  Prescan complete in {pre_elapsed:.1}s.          ");
+
+    let measured_sec_per_mm_300 = if !is_virtual && caps.bed_height_mm > 10.0 {
+        let s_el = pre_scan_started
+            .map(|s| s.elapsed().as_secs_f64())
+            .unwrap_or(pre_elapsed);
+        Some((((s_el - 5.5).max(3.0)) / caps.bed_height_mm).clamp(0.015, 0.12))
+    } else {
+        None
+    };
     let det = detect_frames(
         &prescan,
         &DetectOptions {
@@ -262,19 +307,23 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let strips = plan_fine_scans(
+    let strips = plan_fine_scans_for_mode(
         &det.frames,
         caps.bed_width_mm,
         caps.bed_height_mm,
         3.0,
-        args.merge_strips,
+        args.fine_dpi,
+        args.pass_mode,
     );
+    let est = estimate_fine_scan(&strips, args.fine_dpi, is_virtual, measured_sec_per_mm_300);
     println!(
-        "Fine scanning {} frame(s) across {} strip pass(es) at {} DPI ({}-bit)...",
+        "Fine scanning {} frame(s) across {} pass(es) [{:?}] at {} DPI ({}-bit, est ~{:.0}s)...",
         det.frames.len(),
         strips.len(),
+        args.pass_mode,
         args.fine_dpi,
-        args.bit_depth.bits()
+        args.bit_depth.bits(),
+        est.estimated_sec
     );
 
     let export_opts = ExportOptions {
@@ -308,10 +357,11 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let fine_t0 = Instant::now();
     let mut saved_count = 0u32;
     for (s_idx, strip) in strips.iter().enumerate() {
         println!(
-            "  Strip {}/{}: ({:.1}, {:.1}) {:.1}x{:.1} mm -> {} frame(s)",
+            "  Pass {}/{}: ({:.1}, {:.1}) {:.1}x{:.1} mm -> {} frame(s)",
             s_idx + 1,
             strips.len(),
             strip.rect_mm.x_mm,
@@ -320,12 +370,33 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             strip.rect_mm.height_mm,
             strip.frame_indices.len()
         );
-        let region = scanner.scan_region(&ScanRequest {
-            rect_mm: strip.rect_mm,
-            dpi: args.fine_dpi,
-            bit_depth: args.bit_depth,
-            preview: false,
-        })?;
+        let mut s_started: Option<Instant> = None;
+        let region = scanner.scan_region_with_progress(
+            &ScanRequest {
+                rect_mm: strip.rect_mm,
+                dpi: args.fine_dpi,
+                bit_depth: args.bit_depth,
+                preview: false,
+            },
+            &never_cancel,
+            &mut |f| {
+                if f > 0.0 && s_started.is_none() {
+                    s_started = Some(Instant::now());
+                }
+                let pct = (f * 100.0).round() as u32;
+                if f >= 0.04 {
+                    let s_el = s_started
+                        .map(|s| s.elapsed().as_secs_f64())
+                        .unwrap_or(0.0);
+                    let eta = s_el * ((1.0 - f) / f) as f64;
+                    print!("\r    Scanning: {pct:3}% (~{eta:.0}s left)   ");
+                } else {
+                    print!("\r    Scanning: calibrating...       ");
+                }
+                let _ = std::io::stdout().flush();
+            },
+        )?;
+        println!("\r    Scan pass complete.            ");
         for &fi in &strip.frame_indices {
             let frame = &det.frames[fi];
             let mut rectified = rectify_frame(&region, frame, &rectify_opts)?;
@@ -344,7 +415,10 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     scanner.close()?;
-    println!("Done. Saved {saved_count} file(s).");
+    println!(
+        "Done. Saved {saved_count} file(s) in {:.1}s.",
+        fine_t0.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 

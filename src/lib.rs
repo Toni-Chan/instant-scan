@@ -24,12 +24,15 @@ pub use formats::{
     InstantFormat, STANDARD_FORMATS,
 };
 pub use image_buf::{BitDepth, ImagePixels, ScanImage, MM_PER_INCH};
-pub use planner::{plan_fine_scans, PlannedScanStrip};
+pub use planner::{
+    estimate_fine_scan, plan_fine_scans, plan_fine_scans_for_mode, FineScanEstimate,
+    PlannedScanStrip, ScanPassMode,
+};
 pub use rectify::{
     preview_frame_upright, preview_frame_upright_adjusted, rectify_frame,
     rectify_frame_cancellable, RectifyOptions,
 };
 pub use scanner::{
-    discover_scanners, open_scanner, BackendKind, FlatbedScanner, ScanRectMm, ScanRequest,
-    ScannerCapabilities, ScannerDescriptor,
+    discover_scanners, open_scanner, BackendKind, FlatbedScanner, ScanProgress, ScanRectMm,
+    ScanRequest, ScannerCapabilities, ScannerDescriptor,
 };

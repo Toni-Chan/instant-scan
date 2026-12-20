@@ -71,6 +71,11 @@
     outputDirLabel: document.getElementById("output-dir-label"),
     btnCancel: document.getElementById("btn-cancel"),
     btnScanSave: document.getElementById("btn-scan-save"),
+    scanEstimate: document.getElementById("scan-estimate"),
+    progressWrap: document.getElementById("progress-bar-wrap"),
+    progressLabel: document.getElementById("progress-label"),
+    progressEta: document.getElementById("progress-eta"),
+    progressFill: document.getElementById("progress-fill"),
     bedMeta: document.getElementById("bed-meta"),
     btnRedetect: document.getElementById("btn-redetect"),
     btnAddFrame: document.getElementById("btn-add-frame"),
@@ -96,7 +101,7 @@
     inpW: document.getElementById("inp-w"),
     inpH: document.getElementById("inp-h"),
     inpTrim: document.getElementById("inp-trim"),
-    inpMergeStrips: document.getElementById("inp-merge-strips"),
+    inpPassMode: document.getElementById("inp-pass-mode"),
     inpPrefix: document.getElementById("inp-prefix"),
     inpApplyIcc: document.getElementById("inp-apply-icc"),
     inpAutoLevels: document.getElementById("inp-auto-levels"),
@@ -637,6 +642,7 @@
       state.drag = null;
       const f = selectedFrame();
       if (f) schedulePreview(f, 0);
+      refreshScanEstimate();
       notifyUserActivity();
     }
   }
@@ -690,6 +696,67 @@
     }, delayMs);
   }
 
+  function formatDuration(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${m}m ${rem}s`;
+  }
+
+  function hideProgressBar() {
+    el.progressWrap.hidden = true;
+    el.progressFill.classList.remove("indeterminate");
+    el.progressFill.style.width = "0%";
+    el.progressEta.textContent = "";
+  }
+
+  function updateProgressUI(p) {
+    if (!p) return;
+    el.progressWrap.hidden = false;
+    el.progressLabel.textContent = p.message || "Working…";
+    const pct = Math.round(Math.max(0, Math.min(1, Number(p.fraction) || 0)) * 100);
+    const parts = [`${pct}%`, formatDuration(p.elapsed_sec || 0)];
+    if (p.eta_sec != null && p.eta_sec > 0.5 && p.phase !== "done") {
+      parts.push(`~${formatDuration(p.eta_sec)} left`);
+    }
+    el.progressEta.textContent = parts.join(" · ");
+    if (p.phase === "calibrating") {
+      el.progressFill.classList.add("indeterminate");
+      el.progressFill.style.width = "28%";
+    } else {
+      el.progressFill.classList.remove("indeterminate");
+      el.progressFill.style.width = `${pct}%`;
+    }
+  }
+
+  let estimateSeq = 0;
+  async function refreshScanEstimate() {
+    const enabled = state.frames.some((x) => x.enabled);
+    if (!state.caps || !enabled) {
+      el.scanEstimate.hidden = true;
+      return;
+    }
+    const seq = ++estimateSeq;
+    try {
+      const est = await invoke("estimate_fine_scan_time", {
+        frames: state.frames,
+        fineDpi: Number(el.fineDpi.value),
+        passMode: el.inpPassMode.value,
+      });
+      if (seq !== estimateSeq) return;
+      if (est && est.passes > 0) {
+        const passLabel = est.passes === 1 ? "1 pass" : `${est.passes} passes`;
+        el.scanEstimate.textContent = `~${formatDuration(est.estimated_sec)} · ${passLabel}`;
+        el.scanEstimate.hidden = false;
+      } else {
+        el.scanEstimate.hidden = true;
+      }
+    } catch {
+      if (seq === estimateSeq) el.scanEstimate.hidden = true;
+    }
+  }
+
   function renderUI() {
     const hasPrescan = Boolean(state.prescan);
     el.btnRedetect.disabled = !hasPrescan;
@@ -700,6 +767,7 @@
 
     renderOverlay();
     renderFrameList();
+    refreshScanEstimate();
 
     if (f) {
       el.inspectorEmpty.hidden = true;
@@ -722,6 +790,17 @@
 
   async function init() {
     syncColorControls();
+    if (window.__TAURI__?.event?.listen) {
+      try {
+        await window.__TAURI__.event.listen("scan-progress", (evt) => {
+          if (state.isScanning && !state.cancelling) {
+            updateProgressUI(evt.payload);
+          }
+        });
+      } catch (err) {
+        console.warn("scan-progress listener unavailable:", err);
+      }
+    }
     try {
       const [scanners, defaultDir] = await Promise.all([
         invoke("list_scanners"),
@@ -821,6 +900,7 @@
       state.isScanning = false;
       state.activeOp = null;
       state.cancelling = false;
+      hideProgressBar();
       setBusyControls(false);
       if (ok) {
         resetAutoScanTimer();
@@ -937,6 +1017,9 @@
         f[key] = v;
         renderOverlay();
         schedulePreview(f);
+        if (key === "height_mm" || key === "width_mm") {
+          refreshScanEstimate();
+        }
         notifyUserActivity();
       }
     });
@@ -1080,8 +1163,13 @@
     notifyUserActivity();
   });
 
-  for (const ctrl of [el.fineDpi, el.bitDepth, el.exportFormat, el.inpMergeStrips, el.inpPrefix]) {
-    ctrl.addEventListener("change", notifyUserActivity);
+  for (const ctrl of [el.fineDpi, el.bitDepth, el.exportFormat, el.inpPassMode, el.inpPrefix]) {
+    ctrl.addEventListener("change", () => {
+      if (ctrl === el.fineDpi || ctrl === el.inpPassMode) {
+        refreshScanEstimate();
+      }
+      notifyUserActivity();
+    });
   }
   el.inpPrefix.addEventListener("input", notifyUserActivity);
 
@@ -1090,6 +1178,7 @@
       if (state.cancelling) return;
       state.cancelling = true;
       updateCancelButton();
+      hideProgressBar();
       setStatus("Cancelling…");
       try {
         await invoke("cancel_operation");
@@ -1149,11 +1238,12 @@
         format: el.exportFormat.value,
         outputDir: state.outputDir,
         prefix: el.inpPrefix.value.trim() || "instant",
-        mergeStrips: el.inpMergeStrips.checked,
+        mergeStrips: el.inpPassMode.value !== "per_frame",
+        passMode: el.inpPassMode.value,
         adjustments: state.adjustments,
       });
       state.prescanScanned = true;
-      setStatus(`Saved ${res.saved.length} scan(s) from ${res.strips_scanned} pass(es)`);
+      setStatus(`Saved ${res.saved.length} scan(s) from ${res.strips_scanned} pass(es) in ${formatDuration(res.elapsed_sec)}`);
       el.gallerySummary.textContent = `${res.saved.length} saved · ${res.strips_scanned} strip pass(es)`;
       el.savedGallery.innerHTML = "";
       for (const item of res.saved) {
@@ -1181,6 +1271,7 @@
       state.isScanning = false;
       state.activeOp = null;
       state.cancelling = false;
+      hideProgressBar();
       setBusyControls(false);
     }
   }

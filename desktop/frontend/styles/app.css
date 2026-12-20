@@ -188,6 +188,71 @@ select:focus, input:focus {
   background: rgba(248, 113, 113, 0.28);
 }
 
+.scan-estimate {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.10);
+}
+
+.progress-strip {
+  padding: 6px 14px 8px;
+  background: #141720;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.progress-strip[hidden] {
+  display: none;
+}
+
+.progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+.progress-eta {
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.progress-track {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background: #232734;
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #38bdf8, #f59e0b);
+  transition: width 160ms ease-out;
+}
+
+.progress-fill.indeterminate {
+  position: absolute;
+  width: 32%;
+  animation: progress-slide 1.25s ease-in-out infinite;
+}
+
+@keyframes progress-slide {
+  0% {
+    left: -32%;
+  }
+  100% {
+    left: 100%;
+  }
+}
+
 #output-dir-label {
   display: inline-block;
   max-width: 170px;

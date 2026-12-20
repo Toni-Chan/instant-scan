@@ -76,10 +76,21 @@
         <button id="btn-choose-dir" class="btn btn-secondary" type="button" title="Choose output folder">
           <span id="output-dir-label">~/Pictures/InstantScans</span>
         </button>
+        <span id="scan-estimate" class="meta-pill scan-estimate" hidden></span>
         <button id="btn-cancel" class="btn btn-secondary btn-small" type="button" hidden>Cancel</button>
         <button id="btn-scan-save" class="btn btn-accent" type="button" disabled>Fine Scan &amp; Save</button>
       </div>
     </header>
+
+    <div id="progress-bar-wrap" class="progress-strip" hidden aria-live="polite">
+      <div class="progress-meta">
+        <span id="progress-label">Scanning…</span>
+        <span id="progress-eta" class="progress-eta"></span>
+      </div>
+      <div class="progress-track">
+        <div id="progress-fill" class="progress-fill"></div>
+      </div>
+    </div>
 
     <main class="workspace">
       <section class="bed-pane" aria-label="Flatbed Prescan">
@@ -256,12 +267,14 @@
             </label>
           </div>
 
-          <div class="control-row">
-            <label class="toggle-row">
-              <input id="inp-merge-strips" type="checkbox" checked />
-              <span>Merge overlapping Y strips</span>
-            </label>
-          </div>
+          <label class="control-stack">
+            <span>Scan Passes</span>
+            <select id="inp-pass-mode" aria-label="Scan pass mode">
+              <option value="smart" selected>Smart (Fastest)</option>
+              <option value="single_pass">Single Pass (All in 1 sweep)</option>
+              <option value="per_frame">Per Frame (Individual)</option>
+            </select>
+          </label>
 
           <label class="control-stack">
             <span>Filename Prefix</span>

@@ -92,6 +92,15 @@ pub struct ScannerDescriptor {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanProgress {
+    pub phase: String,
+    pub fraction: f32,
+    pub message: String,
+    pub elapsed_sec: f64,
+    pub eta_sec: Option<f64>,
+}
+
 /// Pluggable flatbed scanner interface implemented by Epson direct USB interpreter,
 /// virtual/file-backed flatbeds, and future SANE / eSCL / ImageCapture backends.
 pub trait FlatbedScanner: Send {
@@ -108,6 +117,17 @@ pub trait FlatbedScanner: Send {
         }
         Ok(img)
     }
+    fn prescan_with_progress(
+        &mut self,
+        dpi: u32,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(f32),
+    ) -> Result<ScanImage, ScanError> {
+        on_progress(0.0);
+        let img = self.prescan_cancellable(dpi, cancel)?;
+        on_progress(1.0);
+        Ok(img)
+    }
     fn scan_region_cancellable(
         &mut self,
         req: &ScanRequest,
@@ -120,6 +140,17 @@ pub trait FlatbedScanner: Send {
         if cancel.load(Ordering::Acquire) {
             return Err(ScanError::Cancelled);
         }
+        Ok(img)
+    }
+    fn scan_region_with_progress(
+        &mut self,
+        req: &ScanRequest,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(f32),
+    ) -> Result<ScanImage, ScanError> {
+        on_progress(0.0);
+        let img = self.scan_region_cancellable(req, cancel)?;
+        on_progress(1.0);
         Ok(img)
     }
     fn close(&mut self) -> Result<(), ScanError>;

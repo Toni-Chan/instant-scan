@@ -817,12 +817,17 @@ impl NusbBulkTransport {
         let out_addr = out_addr
             .ok_or_else(|| ScanError::Usb("no bulk OUT endpoint found on interface 0".into()))?;
 
-        let in_ep = iface
+        let mut in_ep = iface
             .endpoint::<Bulk, In>(in_addr)
             .map_err(|e| ScanError::Usb(format!("open IN ep 0x{in_addr:02X}: {e}")))?;
-        let out_ep = iface
+        let mut out_ep = iface
             .endpoint::<Bulk, Out>(out_addr)
             .map_err(|e| ScanError::Usb(format!("open OUT ep 0x{out_addr:02X}: {e}")))?;
+
+        // Reset host + device DATA toggles and clear any leftover pipe stall from an
+        // abruptly terminated prior session so INTInit's initial `1B 03` does not stall.
+        let _ = out_ep.clear_halt().wait();
+        let _ = in_ep.clear_halt().wait();
 
         let trace = std::env::var("INSTANT_SCAN_USB_TRACE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -1168,6 +1173,15 @@ impl FlatbedScanner for EpsonInterpreterScanner {
         dpi: u32,
         cancel: &AtomicBool,
     ) -> Result<ScanImage, ScanError> {
+        self.prescan_with_progress(dpi, cancel, &mut |_| {})
+    }
+
+    fn prescan_with_progress(
+        &mut self,
+        dpi: u32,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(f32),
+    ) -> Result<ScanImage, ScanError> {
         let req = ScanRequest {
             rect_mm: crate::scanner::ScanRectMm::full_bed(
                 self.caps.bed_width_mm,
@@ -1179,7 +1193,7 @@ impl FlatbedScanner for EpsonInterpreterScanner {
         };
         let mut img = self
             .session
-            .scan_reflective_cancellable(&req, &self.identity, cancel)?;
+            .scan_reflective_with_progress(&req, &self.identity, cancel, on_progress)?;
         img.icc_profile = self.icc_bytes.clone();
         Ok(img)
     }
@@ -1189,9 +1203,18 @@ impl FlatbedScanner for EpsonInterpreterScanner {
         req: &ScanRequest,
         cancel: &AtomicBool,
     ) -> Result<ScanImage, ScanError> {
+        self.scan_region_with_progress(req, cancel, &mut |_| {})
+    }
+
+    fn scan_region_with_progress(
+        &mut self,
+        req: &ScanRequest,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(f32),
+    ) -> Result<ScanImage, ScanError> {
         let mut img = self
             .session
-            .scan_reflective_cancellable(req, &self.identity, cancel)?;
+            .scan_reflective_with_progress(req, &self.identity, cancel, on_progress)?;
         img.icc_profile = self.icc_bytes.clone();
         Ok(img)
     }

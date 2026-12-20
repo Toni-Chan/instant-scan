@@ -232,6 +232,17 @@ impl<C: EsciChannel> EsciSession<C> {
         id: &EsciIdentity,
         cancel: &AtomicBool,
     ) -> Result<ScanImage, ScanError> {
+        self.scan_reflective_with_progress(req, id, cancel, &mut |_| {})
+    }
+
+    /// Perform a reflective flatbed scan with cooperative cancellation and block-level progress (`0.0..=1.0`).
+    pub fn scan_reflective_with_progress(
+        &mut self,
+        req: &ScanRequest,
+        id: &EsciIdentity,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(f32),
+    ) -> Result<ScanImage, ScanError> {
         if cancel.load(Ordering::Acquire) {
             return Err(ScanError::Cancelled);
         }
@@ -278,6 +289,7 @@ impl<C: EsciChannel> EsciSession<C> {
                         origin_mm,
                         req.bit_depth,
                         cancel,
+                        on_progress,
                     )?
                 } else if ack2[0] == NAK {
                     self.scan_classic(
@@ -290,6 +302,7 @@ impl<C: EsciChannel> EsciSession<C> {
                         req.bit_depth,
                         req.preview,
                         cancel,
+                        on_progress,
                     )?
                 } else {
                     return Err(ScanError::Protocol(format!(
@@ -308,6 +321,7 @@ impl<C: EsciChannel> EsciSession<C> {
                     req.bit_depth,
                     req.preview,
                     cancel,
+                    on_progress,
                 )?
             } else {
                 return Err(ScanError::Protocol(format!(
@@ -326,6 +340,7 @@ impl<C: EsciChannel> EsciSession<C> {
                 req.bit_depth,
                 req.preview,
                 cancel,
+                on_progress,
             )?
         };
 
@@ -362,6 +377,7 @@ impl<C: EsciChannel> EsciSession<C> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_fs_g_image(
         &mut self,
         w_px: u32,
@@ -370,6 +386,7 @@ impl<C: EsciChannel> EsciSession<C> {
         origin_mm: (f64, f64),
         bit_depth: BitDepth,
         cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(f32),
     ) -> Result<ScanImage, ScanError> {
         let bytes_per_sample = match bit_depth {
             BitDepth::Bits8 => 1usize,
@@ -382,6 +399,7 @@ impl<C: EsciChannel> EsciSession<C> {
         if cancel.load(Ordering::Acquire) {
             return Err(ScanError::Cancelled);
         }
+        on_progress(0.0);
         self.write_traced(&[FS, b'G'])?;
         // Verified Interpreter 282 FS G protocol:
         //   1. Write [0x1C, 0x47] (FS G)
@@ -420,6 +438,7 @@ impl<C: EsciChannel> EsciSession<C> {
             )));
         }
 
+        let mut last_reported_pct: i32 = -1;
         for b_idx in 0..total_blocks {
             if cancel.load(Ordering::Acquire) {
                 let _ = self.cancel();
@@ -444,6 +463,12 @@ impl<C: EsciChannel> EsciSession<C> {
                 eprintln!("[esci FS G blk {b_idx} ({len}B)] {preview}");
             }
             raw.extend_from_slice(&chunk);
+            let frac = (b_idx + 1) as f32 / total_blocks as f32;
+            let pct = (frac * 100.0) as i32;
+            if pct > last_reported_pct {
+                last_reported_pct = pct;
+                on_progress(frac.clamp(0.0, 1.0));
+            }
             if b_idx + 1 < total_blocks {
                 if cancel.load(Ordering::Acquire) {
                     let _ = self.cancel();
@@ -474,6 +499,7 @@ impl<C: EsciChannel> EsciSession<C> {
         bit_depth: BitDepth,
         preview: bool,
         cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(f32),
     ) -> Result<ScanImage, ScanError> {
         if cancel.load(Ordering::Acquire) {
             return Err(ScanError::Cancelled);
@@ -518,13 +544,16 @@ impl<C: EsciChannel> EsciSession<C> {
         self.expect_ack("ESC g params")?;
 
         // ESC G: start scan and read 6-byte headers until EOF.
-        let mut raw = Vec::with_capacity(
-            w_px as usize * h_px as usize * 3 * usize::from(bit_depth == BitDepth::Bits16)
-                + w_px as usize * h_px as usize * 3,
-        );
+        let expected_bytes = w_px as usize
+            * h_px as usize
+            * 3
+            * if bit_depth == BitDepth::Bits16 { 2 } else { 1 };
+        let mut raw = Vec::with_capacity(expected_bytes);
         if cancel.load(Ordering::Acquire) {
             return Err(ScanError::Cancelled);
         }
+        on_progress(0.0);
+        let mut last_reported_pct: i32 = -1;
         self.channel.write(&[ESC, b'G'])?;
         loop {
             if cancel.load(Ordering::Acquire) {
@@ -547,8 +576,15 @@ impl<C: EsciChannel> EsciSession<C> {
                 let mut chunk = vec![0u8; total];
                 self.read_exact(&mut chunk)?;
                 raw.extend_from_slice(&chunk);
+                let frac = (raw.len() as f32 / expected_bytes.max(1) as f32).clamp(0.0, 1.0);
+                let pct = (frac * 100.0) as i32;
+                if pct > last_reported_pct {
+                    last_reported_pct = pct;
+                    on_progress(frac);
+                }
             }
             if status & 0x80 != 0 {
+                on_progress(1.0);
                 break;
             }
             if cancel.load(Ordering::Acquire) {
