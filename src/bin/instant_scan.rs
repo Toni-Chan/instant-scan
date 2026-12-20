@@ -21,6 +21,11 @@ struct CliArgs {
     merge_strips: bool,
     contrast: f32,
     saturation: f32,
+    apply_scanner_icc: bool,
+    auto_levels: bool,
+    neutralize_white_border: bool,
+    black_point: f32,
+    white_point: f32,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -38,6 +43,11 @@ fn parse_args() -> Result<CliArgs, String> {
         merge_strips: true,
         contrast: 0.0,
         saturation: 0.0,
+        apply_scanner_icc: true,
+        auto_levels: true,
+        neutralize_white_border: false,
+        black_point: 0.0,
+        white_point: 255.0,
     };
 
     let mut it = std::env::args().skip(1);
@@ -88,6 +98,21 @@ fn parse_args() -> Result<CliArgs, String> {
                 };
             }
             "--no-merge-strips" => args.merge_strips = false,
+            "--no-icc" => args.apply_scanner_icc = false,
+            "--no-auto-levels" => args.auto_levels = false,
+            "--neutralize-border" => args.neutralize_white_border = true,
+            "--black-point" => {
+                args.black_point = need_val()?
+                    .parse::<f32>()
+                    .map_err(|_| "invalid --black-point (expected 0..120)".to_string())?
+                    .clamp(0.0, 120.0);
+            }
+            "--white-point" => {
+                args.white_point = need_val()?
+                    .parse::<f32>()
+                    .map_err(|_| "invalid --white-point (expected 135..255)".to_string())?
+                    .clamp(135.0, 255.0);
+            }
             "--contrast" => {
                 args.contrast = need_val()?
                     .parse::<f32>()
@@ -125,6 +150,11 @@ OPTIONS:
     --out <DIR>             Output directory (default: ./instant-scans)
     --prefix <PREFIX>       Filename prefix (default: instant)
     --background <MODE>     auto | dark | white (default: auto)
+    --no-icc                Disable automatic Scanner ICC -> sRGB conversion
+    --no-auto-levels        Disable automatic black/white point levels
+    --neutralize-border     Per-channel auto-levels to remove white-border tint
+    --black-point <0..120>  Manual black point (default: 0)
+    --white-point <135..255> Manual white point (default: 255)
     --contrast <VAL>        Global output contrast, -100..100 (default: 0)
     --saturation <VAL>      Global output saturation, -100..100 (default: 0)
     --no-merge-strips       Scan each frame separately instead of merging Y-overlapping strips"
@@ -212,14 +242,25 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
     };
     let rectify_opts = RectifyOptions::default();
     let adjustments = ColorAdjustments {
+        apply_scanner_icc: args.apply_scanner_icc,
+        auto_levels: args.auto_levels,
+        neutralize_white_border: args.neutralize_white_border,
+        black_point: args.black_point,
+        white_point: args.white_point,
         contrast: args.contrast,
         saturation: args.saturation,
     }
     .clamped();
     if !adjustments.is_identity() {
         println!(
-            "Applying global color adjustments: contrast={:+.1}, saturation={:+.1}",
-            adjustments.contrast, adjustments.saturation
+            "Tone pipeline: icc={}, auto_levels={}, neutralize_border={}, bp={:.0}, wp={:.0}, contrast={:+.1}, saturation={:+.1}",
+            adjustments.apply_scanner_icc,
+            adjustments.auto_levels,
+            adjustments.neutralize_white_border,
+            adjustments.black_point,
+            adjustments.white_point,
+            adjustments.contrast,
+            adjustments.saturation
         );
     }
 

@@ -750,16 +750,46 @@ impl NusbBulkTransport {
             .open()
             .wait()
             .map_err(|e| ScanError::Usb(format!("open: {e}")))?;
-        let iface = dev.claim_interface(0).wait().map_err(|e| {
-            let msg = format!("{e}");
-            if msg.contains("0xe00002c5") || msg.to_ascii_lowercase().contains("exclusive") {
-                ScanError::Usb(format!(
-                    "claim_interface(0): {msg} — quit Epson ScanSmart / Epson Scanner Monitor / Event Manager and try again"
-                ))
-            } else {
-                ScanError::Usb(format!("claim_interface(0): {msg}"))
+
+        let default_cfg = dev
+            .configurations()
+            .next()
+            .map(|c| c.configuration_value())
+            .unwrap_or(1);
+        if dev.active_configuration().is_err() {
+            let _ = dev.set_configuration(default_cfg).wait();
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+
+        let iface = match dev.claim_interface(0).wait() {
+            Ok(i) => i,
+            Err(first_err) if format!("{first_err}").to_ascii_lowercase().contains("not found") => {
+                // macOS can leave an IOUSBHostDevice unconfigured (missing interface@0) after
+                // a client exits abruptly; re-selecting Configuration 1 republishes it.
+                let _ = dev.set_configuration(default_cfg).wait();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                dev.claim_interface(0).wait().map_err(|e| {
+                    let msg = format!("{e}");
+                    if msg.contains("0xe00002c5") || msg.to_ascii_lowercase().contains("exclusive") {
+                        ScanError::Usb(format!(
+                            "claim_interface(0): {msg} — quit Epson ScanSmart / Epson Scanner Monitor / Event Manager and try again"
+                        ))
+                    } else {
+                        ScanError::Usb(format!("claim_interface(0): {msg}"))
+                    }
+                })?
             }
-        })?;
+            Err(e) => {
+                let msg = format!("{e}");
+                if msg.contains("0xe00002c5") || msg.to_ascii_lowercase().contains("exclusive") {
+                    return Err(ScanError::Usb(format!(
+                        "claim_interface(0): {msg} — quit Epson ScanSmart / Epson Scanner Monitor / Event Manager and try again"
+                    )));
+                } else {
+                    return Err(ScanError::Usb(format!("claim_interface(0): {msg}")));
+                }
+            }
+        };
 
         let mut in_addr = None;
         let mut out_addr = None;

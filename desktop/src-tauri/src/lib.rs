@@ -211,7 +211,11 @@ async fn run_prescan(
         if token.load(Ordering::Acquire) {
             return Err(CANCELLED_ERR.to_string());
         }
-        let data_url = prescan.encode_png_data_url(1600).map_err(map_scan_err)?;
+        let mut display_prescan = prescan.clone();
+        instant_scan_core::apply_scanner_icc_to_srgb(&mut display_prescan);
+        let data_url = display_prescan
+            .encode_png_data_url(1600)
+            .map_err(map_scan_err)?;
         if token.load(Ordering::Acquire) {
             return Err(CANCELLED_ERR.to_string());
         }

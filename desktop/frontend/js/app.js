@@ -24,6 +24,11 @@
     drag: null,
     previewTimer: null,
     adjustments: {
+      apply_scanner_icc: true,
+      auto_levels: true,
+      neutralize_white_border: false,
+      black_point: 0,
+      white_point: 255,
       contrast: 0,
       saturation: 0,
     },
@@ -79,6 +84,13 @@
     inpTrim: document.getElementById("inp-trim"),
     inpMergeStrips: document.getElementById("inp-merge-strips"),
     inpPrefix: document.getElementById("inp-prefix"),
+    inpApplyIcc: document.getElementById("inp-apply-icc"),
+    inpAutoLevels: document.getElementById("inp-auto-levels"),
+    inpNeutralizeBorder: document.getElementById("inp-neutralize-border"),
+    inpBlackPoint: document.getElementById("inp-black-point"),
+    blackPointValue: document.getElementById("black-point-value"),
+    inpWhitePoint: document.getElementById("inp-white-point"),
+    whitePointValue: document.getElementById("white-point-value"),
     inpContrast: document.getElementById("inp-contrast"),
     contrastValue: document.getElementById("contrast-value"),
     inpSaturation: document.getElementById("inp-saturation"),
@@ -189,6 +201,14 @@
   }
 
   function syncColorControls() {
+    el.inpApplyIcc.checked = Boolean(state.adjustments.apply_scanner_icc);
+    el.inpAutoLevels.checked = Boolean(state.adjustments.auto_levels);
+    el.inpNeutralizeBorder.checked = Boolean(state.adjustments.neutralize_white_border);
+    el.inpNeutralizeBorder.disabled = !state.adjustments.auto_levels;
+    el.inpBlackPoint.value = String(state.adjustments.black_point);
+    el.blackPointValue.textContent = String(Math.round(Number(state.adjustments.black_point) || 0));
+    el.inpWhitePoint.value = String(state.adjustments.white_point);
+    el.whitePointValue.textContent = String(Math.round(Number(state.adjustments.white_point) || 255));
     el.inpContrast.value = String(state.adjustments.contrast);
     el.contrastValue.textContent = formatSigned(state.adjustments.contrast);
     el.inpSaturation.value = String(state.adjustments.saturation);
@@ -489,6 +509,7 @@
   }
 
   async function init() {
+    syncColorControls();
     try {
       const [scanners, defaultDir] = await Promise.all([
         invoke("list_scanners"),
@@ -716,6 +737,51 @@
     notifyUserActivity();
   });
 
+  el.inpApplyIcc.addEventListener("change", () => {
+    state.adjustments.apply_scanner_icc = el.inpApplyIcc.checked;
+    schedulePreview(selectedFrame(), 0);
+    notifyUserActivity();
+  });
+
+  el.inpAutoLevels.addEventListener("change", () => {
+    state.adjustments.auto_levels = el.inpAutoLevels.checked;
+    el.inpNeutralizeBorder.disabled = !state.adjustments.auto_levels;
+    schedulePreview(selectedFrame(), 0);
+    notifyUserActivity();
+  });
+
+  el.inpNeutralizeBorder.addEventListener("change", () => {
+    state.adjustments.neutralize_white_border = el.inpNeutralizeBorder.checked;
+    schedulePreview(selectedFrame(), 0);
+    notifyUserActivity();
+  });
+
+  el.inpBlackPoint.addEventListener("input", () => {
+    const bp = Number(el.inpBlackPoint.value);
+    state.adjustments.black_point = Math.max(0, Math.min(120, bp));
+    if (state.adjustments.white_point < state.adjustments.black_point + 15) {
+      state.adjustments.white_point = Math.min(255, state.adjustments.black_point + 15);
+      el.inpWhitePoint.value = String(state.adjustments.white_point);
+      el.whitePointValue.textContent = String(Math.round(state.adjustments.white_point));
+    }
+    el.blackPointValue.textContent = String(Math.round(state.adjustments.black_point));
+    schedulePreview(selectedFrame());
+    notifyUserActivity();
+  });
+
+  el.inpWhitePoint.addEventListener("input", () => {
+    const wp = Number(el.inpWhitePoint.value);
+    state.adjustments.white_point = Math.max(135, Math.min(255, wp));
+    if (state.adjustments.black_point > state.adjustments.white_point - 15) {
+      state.adjustments.black_point = Math.max(0, state.adjustments.white_point - 15);
+      el.inpBlackPoint.value = String(state.adjustments.black_point);
+      el.blackPointValue.textContent = String(Math.round(state.adjustments.black_point));
+    }
+    el.whitePointValue.textContent = String(Math.round(state.adjustments.white_point));
+    schedulePreview(selectedFrame());
+    notifyUserActivity();
+  });
+
   el.inpContrast.addEventListener("input", () => {
     state.adjustments.contrast = Number(el.inpContrast.value);
     el.contrastValue.textContent = formatSigned(state.adjustments.contrast);
@@ -731,6 +797,11 @@
   });
 
   el.btnResetColor.addEventListener("click", () => {
+    state.adjustments.apply_scanner_icc = true;
+    state.adjustments.auto_levels = true;
+    state.adjustments.neutralize_white_border = false;
+    state.adjustments.black_point = 0;
+    state.adjustments.white_point = 255;
     state.adjustments.contrast = 0;
     state.adjustments.saturation = 0;
     syncColorControls();

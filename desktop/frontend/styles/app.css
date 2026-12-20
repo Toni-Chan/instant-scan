@@ -377,12 +377,28 @@ select:focus, input:focus {
 }
 
 .global-output-panel {
-  padding: 10px 12px;
+  padding: 9px 12px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   border-bottom: 1px solid var(--border);
   background: #15171f;
+}
+
+.tone-toggles {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(43, 48, 62, 0.55);
+}
+
+.tone-toggles .toggle-row {
+  font-size: 11.5px;
+}
+
+.tone-toggles input[type="checkbox"]:disabled + span {
+  opacity: 0.45;
 }
 
 .panel-hint {

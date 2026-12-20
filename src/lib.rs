@@ -3,12 +3,14 @@ pub mod detect;
 pub mod error;
 pub mod export;
 pub mod formats;
+pub mod icc;
 pub mod image_buf;
 pub mod planner;
 pub mod rectify;
 pub mod scanner;
 
 pub use adjust::{apply_color_adjustments, ColorAdjustments};
+pub use icc::{apply_scanner_icc_to_srgb, ScannerIccTransform};
 pub use detect::{
     detect_frames, normalize_angle_deg, BackgroundMode, DetectOptions, DetectedBackground,
     DetectedFrame, DetectionResult,

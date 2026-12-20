@@ -115,6 +115,34 @@
 
         <section class="global-output-panel" aria-label="Global color adjustments">
           <p class="panel-hint">Applied to all exported prints</p>
+          <div class="tone-toggles">
+            <label class="toggle-row" for="inp-apply-icc">
+              <input id="inp-apply-icc" type="checkbox" checked />
+              <span>Scanner ICC → sRGB</span>
+            </label>
+            <label class="toggle-row" for="inp-auto-levels">
+              <input id="inp-auto-levels" type="checkbox" checked />
+              <span>Auto black / white point</span>
+            </label>
+            <label class="toggle-row" for="inp-neutralize-border">
+              <input id="inp-neutralize-border" type="checkbox" />
+              <span>Neutralize white border</span>
+            </label>
+          </div>
+          <div class="control-stack">
+            <div class="slider-header">
+              <label for="inp-black-point">Black Point</label>
+              <span id="black-point-value" class="slider-value">0</span>
+            </div>
+            <input id="inp-black-point" type="range" min="0" max="120" step="1" value="0" />
+          </div>
+          <div class="control-stack">
+            <div class="slider-header">
+              <label for="inp-white-point">White Point</label>
+              <span id="white-point-value" class="slider-value">255</span>
+            </div>
+            <input id="inp-white-point" type="range" min="135" max="255" step="1" value="255" />
+          </div>
           <div class="control-stack">
             <div class="slider-header">
               <label for="inp-contrast">Contrast</label>
