@@ -71,6 +71,8 @@
     autoScanDismissed: false,
     prescanScanned: false,
     isScanning: false,
+    isConnecting: false,
+    connectTickTimer: null,
     activeOp: null,
     cancelling: false,
   };
@@ -96,6 +98,7 @@
     btnEmptyOpenBed: document.getElementById("btn-empty-open-bed"),
     frameGallery: document.getElementById("frame-gallery"),
     scannerSelect: document.getElementById("scanner-select"),
+    btnRefreshScanners: document.getElementById("btn-refresh-scanners"),
     btnOpenFile: document.getElementById("btn-open-file"),
     prescanDpi: document.getElementById("prescan-dpi"),
     bgMode: document.getElementById("bg-mode"),
@@ -203,9 +206,12 @@
   }
 
   function setBusyControls(busy) {
-    el.btnPrescan.disabled = busy;
+    el.btnPrescan.disabled = busy || !state.caps;
     el.btnOpenFile.disabled = busy;
     el.scannerSelect.disabled = busy;
+    if (el.btnRefreshScanners) {
+      el.btnRefreshScanners.disabled = busy;
+    }
     if (busy) {
       el.btnScanSave.disabled = true;
     } else {
@@ -1476,32 +1482,73 @@
     el.btnChooseDir.title = path;
   }
 
-  async function init() {
-    setRawBedOpen(false);
-    syncColorControls();
-    syncReframeUI();
-    if (window.__TAURI__?.event?.listen) {
-      try {
-        await window.__TAURI__.event.listen("scan-progress", (evt) => {
-          if (state.isScanning && !state.cancelling) {
-            updateProgressUI(evt.payload);
-          }
-        });
-      } catch (err) {
-        console.warn("scan-progress listener unavailable:", err);
-      }
-    }
+  async function connectToScanner(id, displayName) {
+    if (state.isConnecting || state.isScanning || !id) return;
+    clearAutoScanTimer();
+    state.prescanScanned = false;
+    state.autoScanDismissed = false;
+    state.caps = null;
+    state.prescan = null;
+    state.frames = [];
+    state.selectedId = null;
+    state.previewUrls.clear();
+    state.savedByFrameId.clear();
+    el.bedStage.hidden = true;
+    el.emptyState.hidden = false;
+    el.railBedThumb.hidden = true;
+    el.railBedThumb.removeAttribute("src");
+    el.bedMeta.textContent = "No prescan yet";
+
+    state.isConnecting = true;
+    setBusyControls(true);
+    const label = displayName || id;
+    const t0 = Date.now();
+    setStatus(`Connecting to ${label}…`);
+    updateProgressUI({
+      phase: "calibrating",
+      fraction: 0.0,
+      message: `Connecting to ${label} (warming up scanner)…`,
+      elapsed_sec: 0,
+      eta_sec: null,
+    });
+    if (state.connectTickTimer) clearInterval(state.connectTickTimer);
+    state.connectTickTimer = setInterval(() => {
+      if (!state.isConnecting) return;
+      const elapsed = (Date.now() - t0) / 1000;
+      updateProgressUI({
+        phase: "calibrating",
+        fraction: 0.0,
+        message: `Connecting to ${label} (warming up scanner)…`,
+        elapsed_sec: elapsed,
+        eta_sec: null,
+      });
+    }, 1000);
+
     try {
-      const [scanners, defaultDir, savedSettings] = await Promise.all([
-        invoke("list_scanners"),
-        invoke("get_default_output_dir"),
-        invoke("load_settings").catch(() => null),
-      ]);
+      state.caps = await invoke("connect_scanner", { id });
+      setStatus(`Connected: ${state.caps.name}`);
+    } catch (err) {
+      state.caps = null;
+      setStatus(`Connect failed: ${err}`);
+    } finally {
+      if (state.connectTickTimer) {
+        clearInterval(state.connectTickTimer);
+        state.connectTickTimer = null;
+      }
+      state.isConnecting = false;
+      hideProgressBar();
+      setBusyControls(false);
+      renderUI();
+    }
+  }
+
+  async function refreshScanners({ autoConnect = false, preferPhysical = false } = {}) {
+    if (state.isConnecting || state.isScanning) return;
+    if (el.btnRefreshScanners) el.btnRefreshScanners.disabled = true;
+    try {
+      const scanners = await invoke("list_scanners");
       state.scanners = scanners;
-      updateOutputDirLabel(defaultDir);
-      applyLoadedSettings(savedSettings);
-      state.settingsLoaded = true;
-      renderGallery();
+      const prevSelected = el.scannerSelect.value;
 
       el.scannerSelect.innerHTML = "";
       for (const s of scanners) {
@@ -1511,12 +1558,66 @@
         el.scannerSelect.appendChild(opt);
       }
 
-      const firstReady = scanners.find((s) => s.available);
-      if (firstReady) {
+      const firstPhysical = scanners.find((s) => s.available && s.id.startsWith("epson:"));
+      const firstReady = firstPhysical || scanners.find((s) => s.available);
+
+      if (autoConnect && firstReady) {
         el.scannerSelect.value = firstReady.id;
-        state.caps = await invoke("connect_scanner", { id: firstReady.id });
-        setStatus(`Connected: ${state.caps.name}`);
+        await connectToScanner(firstReady.id, firstReady.name);
+        return;
       }
+
+      if (preferPhysical && firstPhysical && state.caps?.id !== firstPhysical.id) {
+        el.scannerSelect.value = firstPhysical.id;
+        await connectToScanner(firstPhysical.id, firstPhysical.name);
+        return;
+      }
+
+      if (prevSelected && scanners.some((s) => s.id === prevSelected)) {
+        el.scannerSelect.value = prevSelected;
+      } else if (firstReady) {
+        el.scannerSelect.value = firstReady.id;
+      }
+
+      const readyCount = scanners.filter((s) => s.available).length;
+      if (preferPhysical) {
+        setStatus(`Found ${readyCount} available scanner(s)`);
+      }
+    } catch (err) {
+      setStatus(`Scanner scan failed: ${err}`);
+    } finally {
+      if (el.btnRefreshScanners && !state.isConnecting && !state.isScanning) {
+        el.btnRefreshScanners.disabled = false;
+      }
+    }
+  }
+
+  async function init() {
+    setRawBedOpen(false);
+    syncColorControls();
+    syncReframeUI();
+    setBusyControls(false);
+    if (window.__TAURI__?.event?.listen) {
+      try {
+        await window.__TAURI__.event.listen("scan-progress", (evt) => {
+          if ((state.isScanning || state.isConnecting) && !state.cancelling) {
+            updateProgressUI(evt.payload);
+          }
+        });
+      } catch (err) {
+        console.warn("scan-progress listener unavailable:", err);
+      }
+    }
+    try {
+      const [defaultDir, savedSettings] = await Promise.all([
+        invoke("get_default_output_dir"),
+        invoke("load_settings").catch(() => null),
+      ]);
+      updateOutputDirLabel(defaultDir);
+      applyLoadedSettings(savedSettings);
+      state.settingsLoaded = true;
+      renderGallery();
+      await refreshScanners({ autoConnect: true });
     } catch (err) {
       setStatus(`Init error: ${err}`);
     }
@@ -1524,28 +1625,15 @@
 
   el.scannerSelect.addEventListener("change", async () => {
     const id = el.scannerSelect.value;
-    clearAutoScanTimer();
-    state.prescanScanned = false;
-    state.autoScanDismissed = false;
-    setStatus(`Connecting to ${id}…`);
-    try {
-      state.caps = await invoke("connect_scanner", { id });
-      state.prescan = null;
-      state.frames = [];
-      state.selectedId = null;
-      state.previewUrls.clear();
-      state.savedByFrameId.clear();
-      el.bedStage.hidden = true;
-      el.emptyState.hidden = false;
-      el.railBedThumb.hidden = true;
-      el.railBedThumb.removeAttribute("src");
-      el.bedMeta.textContent = "No prescan yet";
-      setStatus(`Connected: ${state.caps.name}`);
-      renderUI();
-    } catch (err) {
-      setStatus(`Connect failed: ${err}`);
-    }
+    const spec = state.scanners.find((s) => s.id === id);
+    await connectToScanner(id, spec?.name || id);
   });
+
+  if (el.btnRefreshScanners) {
+    el.btnRefreshScanners.addEventListener("click", () => {
+      refreshScanners({ preferPhysical: true });
+    });
+  }
 
   el.btnOpenFile.addEventListener("click", async () => {
     try {

@@ -130,17 +130,23 @@ fn emit_progress(app: &tauri::AppHandle, p: ScanProgress) {
 }
 
 #[tauri::command]
-fn list_scanners() -> Vec<ScannerDescriptor> {
-    discover_scanners()
+async fn list_scanners() -> Result<Vec<ScannerDescriptor>, String> {
+    tauri::async_runtime::spawn_blocking(discover_scanners)
+        .await
+        .map_err(|e| format!("list_scanners task failed: {e}"))
 }
 
 #[tauri::command]
-fn get_default_output_dir(state: tauri::State<'_, SharedAppState>) -> String {
-    state
-        .0
-        .lock()
-        .map(|s| s.output_dir.display().to_string())
-        .unwrap_or_else(|_| "./instant-scans".to_string())
+async fn get_default_output_dir(state: tauri::State<'_, SharedAppState>) -> Result<String, String> {
+    let shared = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        shared
+            .lock()
+            .map(|s| s.output_dir.display().to_string())
+            .unwrap_or_else(|_| "./instant-scans".to_string())
+    })
+    .await
+    .map_err(|e| format!("get_default_output_dir task failed: {e}"))
 }
 
 #[tauri::command]
@@ -149,24 +155,48 @@ fn cancel_operation(cancel: tauri::State<'_, CancelController>) {
 }
 
 #[tauri::command]
-fn connect_scanner(
+async fn connect_scanner(
     id: String,
+    app: tauri::AppHandle,
     state: tauri::State<'_, SharedAppState>,
     cancel: tauri::State<'_, CancelController>,
 ) -> Result<ScannerCapabilities, String> {
     cancel.cancel_current();
-    let mut guard = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
-    if let Some(mut old) = guard.scanner.take() {
-        let _ = old.close();
-    }
-    let scanner = open_scanner(&id).map_err(map_scan_err)?;
-    let caps = scanner.capabilities();
-    guard.caps = Some(caps.clone());
-    guard.prescan = None;
-    guard.frames.clear();
-    guard.last_sec_per_mm_300 = None;
-    guard.scanner = Some(scanner);
-    Ok(caps)
+    let shared = Arc::clone(&state.0);
+    emit_progress(
+        &app,
+        ScanProgress {
+            phase: "calibrating".into(),
+            fraction: 0.0,
+            message: format!("Connecting to {id} (initializing firmware)…"),
+            elapsed_sec: 0.0,
+            eta_sec: None,
+        },
+    );
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<ScannerCapabilities, String> {
+        let old_scanner = {
+            let mut guard = shared.lock().map_err(|_| "state lock poisoned".to_string())?;
+            guard.caps = None;
+            guard.prescan = None;
+            guard.frames.clear();
+            guard.last_sec_per_mm_300 = None;
+            guard.scanner.take()
+        };
+        // Close previous scanner and open the new one WITHOUT holding the state mutex
+        // so UI/estimate/settings commands never stall during ~14s USB firmware upload.
+        if let Some(mut old) = old_scanner {
+            let _ = old.close();
+        }
+        let scanner = open_scanner(&id).map_err(map_scan_err)?;
+        let caps = scanner.capabilities();
+        let mut guard = shared.lock().map_err(|_| "state lock poisoned".to_string())?;
+        guard.caps = Some(caps.clone());
+        guard.scanner = Some(scanner);
+        Ok(caps)
+    })
+    .await
+    .map_err(|e| format!("connect task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -199,31 +229,42 @@ fn load_virtual_bed_file(
 }
 
 #[tauri::command]
-fn estimate_fine_scan_time(
+async fn estimate_fine_scan_time(
     frames: Vec<DetectedFrame>,
     fine_dpi: u32,
     pass_mode: String,
     state: tauri::State<'_, SharedAppState>,
 ) -> Result<FineScanEstimate, String> {
-    let guard = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
-    let Some(caps) = guard.caps.as_ref() else {
-        return Ok(FineScanEstimate {
-            passes: 0,
-            frame_count: 0,
-            total_height_mm: 0.0,
-            estimated_sec: 0.0,
-        });
-    };
-    let mode = ScanPassMode::from_name(&pass_mode);
-    let strips =
-        plan_fine_scans_for_mode(&frames, caps.bed_width_mm, caps.bed_height_mm, 3.0, fine_dpi, mode);
-    let is_virtual = caps.backend == BackendKind::VirtualFlatbed;
-    Ok(estimate_fine_scan(
-        &strips,
-        fine_dpi,
-        is_virtual,
-        guard.last_sec_per_mm_300,
-    ))
+    let shared = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || -> Result<FineScanEstimate, String> {
+        let guard = shared.lock().map_err(|_| "state lock poisoned".to_string())?;
+        let Some(caps) = guard.caps.as_ref() else {
+            return Ok(FineScanEstimate {
+                passes: 0,
+                frame_count: 0,
+                total_height_mm: 0.0,
+                estimated_sec: 0.0,
+            });
+        };
+        let mode = ScanPassMode::from_name(&pass_mode);
+        let strips = plan_fine_scans_for_mode(
+            &frames,
+            caps.bed_width_mm,
+            caps.bed_height_mm,
+            3.0,
+            fine_dpi,
+            mode,
+        );
+        let is_virtual = caps.backend == BackendKind::VirtualFlatbed;
+        Ok(estimate_fine_scan(
+            &strips,
+            fine_dpi,
+            is_virtual,
+            guard.last_sec_per_mm_300,
+        ))
+    })
+    .await
+    .map_err(|e| format!("estimate task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -373,85 +414,110 @@ async fn run_prescan(
 }
 
 #[tauri::command]
-fn redetect_frames(
+async fn redetect_frames(
     background_mode: String,
     state: tauri::State<'_, SharedAppState>,
 ) -> Result<Vec<DetectedFrame>, String> {
-    let mut guard = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
-    let prescan = guard
-        .prescan
-        .as_ref()
-        .ok_or_else(|| "no prescan available — run Prescan first".to_string())?;
-    let mut det = detect_frames(
-        prescan,
-        &DetectOptions {
-            background_mode: parse_bg_mode(&background_mode),
-            ..Default::default()
-        },
-    );
-    for f in &mut det.frames {
-        f.output_rotation_deg = guard.settings.default_angle_for(f.format);
-    }
-    guard.frames = det.frames.clone();
-    Ok(det.frames)
+    let shared = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || -> Result<Vec<DetectedFrame>, String> {
+        let mut guard = shared.lock().map_err(|_| "state lock poisoned".to_string())?;
+        let prescan = guard
+            .prescan
+            .as_ref()
+            .ok_or_else(|| "no prescan available — run Prescan first".to_string())?;
+        let mut det = detect_frames(
+            prescan,
+            &DetectOptions {
+                background_mode: parse_bg_mode(&background_mode),
+                ..Default::default()
+            },
+        );
+        for f in &mut det.frames {
+            f.output_rotation_deg = guard.settings.default_angle_for(f.format);
+        }
+        guard.frames = det.frames.clone();
+        Ok(det.frames)
+    })
+    .await
+    .map_err(|e| format!("redetect task failed: {e}"))?
 }
 
 #[tauri::command]
-fn preview_frame(
+async fn preview_frame(
     frame: DetectedFrame,
     adjustments: Option<ColorAdjustments>,
     reframe: Option<ReframeOptions>,
     state: tauri::State<'_, SharedAppState>,
 ) -> Result<String, String> {
-    let guard = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
-    let prescan = guard
-        .prescan
-        .as_ref()
-        .ok_or_else(|| "no prescan available".to_string())?;
-    let adj = adjustments.unwrap_or_default();
-    let rf = reframe.unwrap_or_else(|| guard.settings.reframe.clone());
-    preview_frame_upright_with_reframe(prescan, &frame, 840, &adj, &rf).map_err(map_scan_err)
+    let shared = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let guard = shared.lock().map_err(|_| "state lock poisoned".to_string())?;
+        let prescan = guard
+            .prescan
+            .as_ref()
+            .ok_or_else(|| "no prescan available".to_string())?;
+        let adj = adjustments.unwrap_or_default();
+        let rf = reframe.unwrap_or_else(|| guard.settings.reframe.clone());
+        preview_frame_upright_with_reframe(prescan, &frame, 840, &adj, &rf).map_err(map_scan_err)
+    })
+    .await
+    .map_err(|e| format!("preview task failed: {e}"))?
 }
 
 #[tauri::command]
-fn auto_level_frame(
+async fn auto_level_frame(
     mut frame: DetectedFrame,
     state: tauri::State<'_, SharedAppState>,
 ) -> Result<DetectedFrame, String> {
-    let guard = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
-    let prescan = guard
-        .prescan
-        .as_ref()
-        .ok_or_else(|| "no prescan available".to_string())?;
-    align_frame_to_inner_window(prescan, &mut frame, 5.0, 5.0);
-    Ok(frame)
+    let shared = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || -> Result<DetectedFrame, String> {
+        let guard = shared.lock().map_err(|_| "state lock poisoned".to_string())?;
+        let prescan = guard
+            .prescan
+            .as_ref()
+            .ok_or_else(|| "no prescan available".to_string())?;
+        align_frame_to_inner_window(prescan, &mut frame, 5.0, 5.0);
+        Ok(frame)
+    })
+    .await
+    .map_err(|e| format!("auto_level task failed: {e}"))?
 }
 
 #[tauri::command]
-fn load_settings(state: tauri::State<'_, SharedAppState>) -> Result<AppSettings, String> {
-    let guard = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
-    let mut s = guard.settings.clone();
-    if s.output_dir.as_deref().map(|v| v.trim().is_empty()).unwrap_or(true) {
-        s.output_dir = Some(guard.output_dir.display().to_string());
-    }
-    Ok(s)
+async fn load_settings(state: tauri::State<'_, SharedAppState>) -> Result<AppSettings, String> {
+    let shared = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || -> Result<AppSettings, String> {
+        let guard = shared.lock().map_err(|_| "state lock poisoned".to_string())?;
+        let mut s = guard.settings.clone();
+        if s.output_dir.as_deref().map(|v| v.trim().is_empty()).unwrap_or(true) {
+            s.output_dir = Some(guard.output_dir.display().to_string());
+        }
+        Ok(s)
+    })
+    .await
+    .map_err(|e| format!("load_settings task failed: {e}"))?
 }
 
 #[tauri::command]
-fn save_settings(
+async fn save_settings(
     mut settings: AppSettings,
     state: tauri::State<'_, SharedAppState>,
 ) -> Result<(), String> {
-    settings.normalize_all_angles();
-    settings.adjustments = settings.adjustments.clamped();
-    let mut guard = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
-    if let Some(dir) = settings.output_dir.as_deref().filter(|v| !v.trim().is_empty()) {
-        guard.output_dir = PathBuf::from(dir);
-    }
-    guard.settings = settings.clone();
-    drop(guard);
-    settings.save_default().map_err(map_scan_err)?;
-    Ok(())
+    let shared = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        settings.normalize_all_angles();
+        settings.adjustments = settings.adjustments.clamped();
+        let mut guard = shared.lock().map_err(|_| "state lock poisoned".to_string())?;
+        if let Some(dir) = settings.output_dir.as_deref().filter(|v| !v.trim().is_empty()) {
+            guard.output_dir = PathBuf::from(dir);
+        }
+        guard.settings = settings.clone();
+        drop(guard);
+        settings.save_default().map_err(map_scan_err)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("save_settings task failed: {e}"))?
 }
 
 #[tauri::command]
