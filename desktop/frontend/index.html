@@ -295,6 +295,42 @@
               </label>
             </div>
           </details>
+
+          <details id="reframe-details" class="film-angles-details" open>
+            <summary class="film-angles-summary">
+              <span>Crop &amp; Reframe</span>
+              <span id="reframe-badge" class="meta-pill">Off</span>
+            </summary>
+            <div class="reframe-panel">
+              <label class="toggle-row" for="inp-reframe-enabled">
+                <input id="inp-reframe-enabled" type="checkbox" />
+                <span>Strip scanned border &amp; reframe</span>
+              </label>
+              <div id="reframe-controls" class="reframe-controls is-disabled">
+                <label class="toggle-row" for="inp-reframe-export-inner">
+                  <input id="inp-reframe-export-inner" type="checkbox" checked />
+                  <span>Also save borderless inner photo</span>
+                </label>
+                <div class="reframe-color-row">
+                  <span class="reframe-label">Border</span>
+                  <select id="inp-reframe-border-preset" aria-label="Reframe border color preset">
+                    <option value="classic_white" selected>Classic White</option>
+                    <option value="pure_white">Pure White</option>
+                    <option value="matte_black">Matte Black</option>
+                    <option value="custom">Custom</option>
+                  </select>
+                  <input id="inp-reframe-color" type="color" value="#f8f7f4" aria-label="Reframe border color" />
+                </div>
+                <div class="control-stack">
+                  <div class="slider-header">
+                    <label for="inp-reframe-inset">Inner Trim</label>
+                    <span id="reframe-inset-value" class="slider-value">0.6 mm</span>
+                  </div>
+                  <input id="inp-reframe-inset" type="range" min="0.0" max="3.0" step="0.1" value="0.6" />
+                </div>
+              </div>
+            </div>
+          </details>
         </section>
 
         <div class="pane-bar">

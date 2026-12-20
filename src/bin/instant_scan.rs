@@ -6,10 +6,11 @@ use std::time::Instant;
 
 use instant_scan_core::adjust::preset_curve_points;
 use instant_scan_core::{
-    apply_color_adjustments, detect_frames, estimate_fine_scan, normalize_cardinal_deg,
-    open_scanner, plan_fine_scans_for_mode, rectify_frame, save_scan_image, BackendKind,
-    BackgroundMode, BitDepth, ColorAdjustments, DetectOptions, ExportFormat, ExportOptions,
-    FlatbedScanner, InstantFormat, RectifyOptions, ScanPassMode, ScanRequest,
+    companion_output_path, detect_frames, estimate_fine_scan, normalize_cardinal_deg,
+    open_scanner, plan_fine_scans_for_mode, process_rectified_frame, save_scan_image,
+    write_scan_image_to_path, BackendKind, BackgroundMode, BitDepth, ColorAdjustments,
+    DetectOptions, ExportFormat, ExportOptions, FlatbedScanner, InstantFormat, RectifyOptions,
+    ReframeOptions, ScanPassMode, ScanRequest,
 };
 
 struct CliArgs {
@@ -34,6 +35,30 @@ struct CliArgs {
     black_point: f32,
     white_point: f32,
     format_angles: std::collections::HashMap<InstantFormat, i16>,
+    reframe: ReframeOptions,
+}
+
+fn parse_hex_color(raw: &str) -> Result<[u8; 3], String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "white" | "classic" | "classic-white" => return Ok([248, 247, 244]),
+        "pure-white" | "pure" => return Ok([255, 255, 255]),
+        "black" | "matte-black" => return Ok([18, 18, 20]),
+        other => {
+            let hex = other.trim_start_matches('#');
+            if hex.len() != 6 {
+                return Err(format!(
+                    "invalid --reframe-border '{raw}' (use white|pure-white|black|#RRGGBB)"
+                ));
+            }
+            let r = u8::from_str_radix(&hex[0..2], 16)
+                .map_err(|_| format!("invalid hex color '{raw}'"))?;
+            let g = u8::from_str_radix(&hex[2..4], 16)
+                .map_err(|_| format!("invalid hex color '{raw}'"))?;
+            let b = u8::from_str_radix(&hex[4..6], 16)
+                .map_err(|_| format!("invalid hex color '{raw}'"))?;
+            Ok([r, g, b])
+        }
+    }
 }
 
 fn parse_curve_spec(spec: &str) -> Result<Vec<[f32; 2]>, String> {
@@ -90,6 +115,7 @@ fn parse_args() -> Result<CliArgs, String> {
         black_point: 0.0,
         white_point: 255.0,
         format_angles: std::collections::HashMap::new(),
+        reframe: ReframeOptions::default(),
     };
 
     let mut it = std::env::args().skip(1);
@@ -204,6 +230,17 @@ fn parse_args() -> Result<CliArgs, String> {
                     args.format_angles.insert(fmt, norm);
                 }
             }
+            "--reframe" => args.reframe.enabled = true,
+            "--reframe-no-inner" => args.reframe.export_inner = false,
+            "--reframe-inset" => {
+                args.reframe.inner_inset_mm = need_val()?
+                    .parse::<f64>()
+                    .map_err(|_| "invalid --reframe-inset (expected mm, e.g. 0.6)".to_string())?
+                    .clamp(0.0, 4.0);
+            }
+            "--reframe-border" => {
+                args.reframe.border_rgb = parse_hex_color(&need_val()?)?;
+            }
             other => return Err(format!("unknown flag: {other}")),
         }
     }
@@ -240,7 +277,11 @@ OPTIONS:
     --pass-mode <MODE>      smart | single | per-frame (default: smart)
     --no-merge-strips       Alias for --pass-mode per-frame
     --format-angle <F=DEG>  Default output angle per film (0|90|-90|180), repeatable
-                            e.g. --format-angle instax_wide=90"
+                            e.g. --format-angle instax_wide=90
+    --reframe               Strip scanned borders and reframe in crisp synthetic border
+    --reframe-inset <MM>    Extra inner crop inset in mm (default: 0.6)
+    --reframe-border <CLR>  white | pure-white | black | #RRGGBB (default: white)
+    --reframe-no-inner      Do not save companion borderless _inner image"
     );
 }
 
@@ -437,18 +478,37 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         println!("\r    Scan pass complete.            ");
         for &fi in &strip.frame_indices {
             let frame = &det.frames[fi];
-            let mut rectified = rectify_frame(&region, frame, &rectify_opts)?;
-            apply_color_adjustments(&mut rectified, &adjustments);
-            let out_path = save_scan_image(&rectified, frame.format, &export_opts, saved_count + 1)?;
+            let out = process_rectified_frame(
+                &region,
+                frame,
+                &rectify_opts,
+                &adjustments,
+                &args.reframe,
+                &never_cancel,
+            )?;
+            let out_path = save_scan_image(&out.primary, frame.format, &export_opts, saved_count + 1)?;
             saved_count += 1;
             println!(
                 "    Saved {} -> {} ({}x{} px, {:.0} DPI)",
                 frame.id,
                 out_path.display(),
-                rectified.width,
-                rectified.height,
-                rectified.dpi
+                out.primary.width,
+                out.primary.height,
+                out.primary.dpi
             );
+            if let Some(inner) = out.inner_content {
+                let inner_path = companion_output_path(&out_path, "inner");
+                write_scan_image_to_path(&inner, &inner_path, args.format)?;
+                saved_count += 1;
+                println!(
+                    "    Saved {} (inner) -> {} ({}x{} px, {:.0} DPI)",
+                    frame.id,
+                    inner_path.display(),
+                    inner.width,
+                    inner.height,
+                    inner.dpi
+                );
+            }
         }
     }
 

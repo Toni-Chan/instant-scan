@@ -2,10 +2,69 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use serde::{Deserialize, Serialize};
+
 use crate::adjust::{apply_color_adjustments, ColorAdjustments};
 use crate::detect::DetectedFrame;
 use crate::error::ScanError;
 use crate::image_buf::{BitDepth, ImagePixels, ScanImage, MM_PER_INCH};
+
+fn default_inner_inset_mm() -> f64 {
+    0.6
+}
+
+fn default_border_rgb() -> [u8; 3] {
+    [248, 247, 244]
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Global options for stripping scanned borders and reframing into a print-perfect instant frame.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ReframeOptions {
+    pub enabled: bool,
+    #[serde(default = "default_inner_inset_mm")]
+    pub inner_inset_mm: f64,
+    #[serde(default = "default_border_rgb")]
+    pub border_rgb: [u8; 3],
+    #[serde(default = "default_true")]
+    pub export_inner: bool,
+}
+
+impl Default for ReframeOptions {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            inner_inset_mm: default_inner_inset_mm(),
+            border_rgb: default_border_rgb(),
+            export_inner: true,
+        }
+    }
+}
+
+impl ReframeOptions {
+    pub fn clamped(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            inner_inset_mm: if self.inner_inset_mm.is_finite() {
+                self.inner_inset_mm.clamp(0.0, 4.0)
+            } else {
+                default_inner_inset_mm()
+            },
+            border_rgb: self.border_rgb,
+            export_inner: self.export_inner,
+        }
+    }
+}
+
+/// Output produced by `process_rectified_frame`.
+pub struct ProcessedFrameOutput {
+    pub primary: ScanImage,
+    pub inner_content: Option<ScanImage>,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct RectifyOptions {
@@ -134,6 +193,23 @@ pub fn preview_frame_upright_adjusted(
     max_dim: u32,
     adjustments: &ColorAdjustments,
 ) -> Result<String, ScanError> {
+    preview_frame_upright_with_reframe(
+        prescan,
+        frame,
+        max_dim,
+        adjustments,
+        &ReframeOptions::default(),
+    )
+}
+
+/// Fast upright preview thumbnail with global color adjustments and optional crop & reframe.
+pub fn preview_frame_upright_with_reframe(
+    prescan: &ScanImage,
+    frame: &DetectedFrame,
+    max_dim: u32,
+    adjustments: &ColorAdjustments,
+    reframe: &ReframeOptions,
+) -> Result<String, ScanError> {
     let out_w_mm = (frame.width_mm - 2.0 * frame.trim_mm).max(5.0);
     let out_h_mm = (frame.height_mm - 2.0 * frame.trim_mm).max(5.0);
     let max_mm = out_w_mm.max(out_h_mm);
@@ -146,16 +222,106 @@ pub fn preview_frame_upright_adjusted(
     } else {
         prescan
     };
-    let mut rectified = rectify_frame(
+    let never = AtomicBool::new(false);
+    let mut preview_reframe = reframe.clamped();
+    preview_reframe.export_inner = false;
+    let out = process_rectified_frame(
         source,
         frame,
         &RectifyOptions {
             refine_edges: false,
             edge_search_mm: 0.0,
         },
+        adjustments,
+        &preview_reframe,
+        &never,
     )?;
-    apply_color_adjustments(&mut rectified, adjustments);
-    rectified.encode_png_data_url(max_dim)
+    out.primary.encode_png_data_url(max_dim)
+}
+
+/// Rectify a frame, optionally strip scanned borders to produce a clean inner photo +
+/// print-perfect synthetic reframed border, apply color adjustments cleanly to the photo,
+/// and apply lossless cardinal output rotation (`output_rotation_deg`) to all outputs.
+pub fn process_rectified_frame(
+    source: &ScanImage,
+    frame: &DetectedFrame,
+    rectify_opts: &RectifyOptions,
+    adjustments: &ColorAdjustments,
+    reframe: &ReframeOptions,
+    cancel: &AtomicBool,
+) -> Result<ProcessedFrameOutput, ScanError> {
+    let rf = reframe.clamped();
+    let spec = frame.format.spec();
+
+    if !rf.enabled || spec.is_none() {
+        let mut img = rectify_frame_cancellable(source, frame, rectify_opts, cancel)?;
+        apply_color_adjustments(&mut img, adjustments);
+        return Ok(ProcessedFrameOutput {
+            primary: img,
+            inner_content: None,
+        });
+    }
+
+    let spec = spec.unwrap();
+    // Step 1: rectify canonically (no trim, no output rotation yet).
+    let mut canonical_frame = frame.clone();
+    canonical_frame.output_rotation_deg = 0;
+    canonical_frame.trim_mm = 0.0;
+    let canonical = rectify_frame_cancellable(source, &canonical_frame, rectify_opts, cancel)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(ScanError::Cancelled);
+    }
+
+    // Step 2: crop out original scanned borders using exact format window + inset.
+    let ppm = canonical.px_per_mm();
+    let sx = canonical_frame.width_mm / spec.outer_w_mm;
+    let sy = canonical_frame.height_mm / spec.outer_h_mm;
+    let inset = rf.inner_inset_mm;
+
+    let crop_x0 = ((spec.border_side_mm * sx + inset) * ppm).round().max(0.0) as u32;
+    let crop_y0 = ((spec.border_top_mm * sy + inset) * ppm).round().max(0.0) as u32;
+    let crop_x1 = (canonical.width as f64 - (spec.border_side_mm * sx + inset) * ppm)
+        .round()
+        .max((crop_x0 + 1) as f64) as u32;
+    let crop_y1 = (canonical.height as f64 - (spec.border_bottom_mm * sy + inset) * ppm)
+        .round()
+        .max((crop_y0 + 1) as f64) as u32;
+
+    let mut inner = canonical.crop_rect(
+        crop_x0,
+        crop_y0,
+        crop_x1.saturating_sub(crop_x0).max(1),
+        crop_y1.saturating_sub(crop_y0).max(1),
+    );
+
+    // Step 3: apply ICC / auto-levels / tone curve / saturation strictly to the inner photo so
+    // dirty scanned borders cannot skew levels and synthetic borders stay pure exact RGB.
+    apply_color_adjustments(&mut inner, adjustments);
+
+    // Step 4: reframe onto an exact print-perfect synthetic border canvas.
+    let out_w = (spec.outer_w_mm * ppm).round().max(1.0) as u32;
+    let out_h = (spec.outer_h_mm * ppm).round().max(1.0) as u32;
+    let dst_x = (spec.border_side_mm * ppm).round().max(0.0) as u32;
+    let dst_y = (spec.border_top_mm * ppm).round().max(0.0) as u32;
+    let aperture_w = (spec.inner_w_mm * ppm).round().max(1.0) as u32;
+    let aperture_h = (spec.inner_h_mm * ppm).round().max(1.0) as u32;
+
+    let fitted = inner.resize_exact(aperture_w, aperture_h);
+    let mut primary = fitted.composite_on_solid(out_w, out_h, dst_x, dst_y, rf.border_rgb);
+    let mut inner_out = if rf.export_inner { Some(inner) } else { None };
+
+    // Step 5: apply lossless cardinal output rotation to both primary and inner outputs.
+    if frame.output_rotation_deg != 0 {
+        primary = primary.rotate_cw_90_deg(frame.output_rotation_deg);
+        if let Some(ref mut ic) = inner_out {
+            *ic = ic.rotate_cw_90_deg(frame.output_rotation_deg);
+        }
+    }
+
+    Ok(ProcessedFrameOutput {
+        primary,
+        inner_content: inner_out,
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -949,5 +1115,89 @@ mod tests {
         let bot_mid = horiz.pixel_rgb_f32(horiz.width as i32 / 2, horiz.height as i32 - 11);
         let diff = rgb_dist_f32(left_mid, bot_mid);
         assert!(diff < 3.0, "expected chin to move to left edge after +90° CW (diff={diff:.2})");
+    }
+
+    #[test]
+    fn crop_and_reframe_strips_scanned_border_and_exports_inner_and_reframed() {
+        let mut scanner = VirtualFlatbedScanner::from_preset(VirtualBedPreset::DarkMixed);
+        let prescan = scanner.prescan(150).unwrap();
+        let gt = preset_ground_truth(VirtualBedPreset::DarkMixed);
+        let never = AtomicBool::new(false);
+        let adj = ColorAdjustments {
+            apply_scanner_icc: false,
+            auto_levels: false,
+            gamma: 1.4,
+            saturation: 25.0,
+            ..Default::default()
+        };
+        let reframe = ReframeOptions {
+            enabled: true,
+            inner_inset_mm: 0.6,
+            border_rgb: [255, 255, 255],
+            export_inner: true,
+        };
+
+        // Polaroid 600 at 0°
+        let p_truth = gt.iter().find(|g| g.format == InstantFormat::Polaroid600).unwrap();
+        let p_spec = p_truth.format.spec().unwrap();
+        let p_frame = DetectedFrame {
+            id: "p1".into(),
+            label: "Polaroid".into(),
+            format: p_truth.format,
+            center_x_mm: p_truth.center_x_mm,
+            center_y_mm: p_truth.center_y_mm,
+            width_mm: p_spec.outer_w_mm,
+            height_mm: p_spec.outer_h_mm,
+            rotation_deg: p_truth.rotation_deg,
+            output_rotation_deg: 0,
+            trim_mm: 0.0,
+            enabled: true,
+            confidence: 1.0,
+            chin_confidence: 1.0,
+        };
+        let p_out = process_rectified_frame(
+            &prescan,
+            &p_frame,
+            &RectifyOptions::default(),
+            &adj,
+            &reframe,
+            &never,
+        )
+        .unwrap();
+        let corner = p_out.primary.pixel_rgb_f32(2, p_out.primary.height as i32 - 3);
+        assert_eq!(corner, [255.0, 255.0, 255.0], "synthetic border must be pure white");
+        let p_inner = p_out.inner_content.expect("inner_content must be exported");
+        assert!(p_inner.width < p_out.primary.width && p_inner.height < p_out.primary.height);
+
+        // Instax Wide rotated +90° CW -> both primary and inner must be vertical
+        let w_truth = gt.iter().find(|g| g.format == InstantFormat::InstaxWide).unwrap();
+        let w_spec = w_truth.format.spec().unwrap();
+        let w_frame = DetectedFrame {
+            id: "w1".into(),
+            label: "Wide".into(),
+            format: w_truth.format,
+            center_x_mm: w_truth.center_x_mm,
+            center_y_mm: w_truth.center_y_mm,
+            width_mm: w_spec.outer_w_mm,
+            height_mm: w_spec.outer_h_mm,
+            rotation_deg: w_truth.rotation_deg,
+            output_rotation_deg: 90,
+            trim_mm: 0.0,
+            enabled: true,
+            confidence: 1.0,
+            chin_confidence: 1.0,
+        };
+        let w_out = process_rectified_frame(
+            &prescan,
+            &w_frame,
+            &RectifyOptions::default(),
+            &adj,
+            &reframe,
+            &never,
+        )
+        .unwrap();
+        assert!(w_out.primary.height > w_out.primary.width, "reframed Wide must be vertical");
+        let w_inner = w_out.inner_content.expect("Wide inner_content must be exported");
+        assert!(w_inner.height > w_inner.width, "inner Wide must also be vertical");
     }
 }

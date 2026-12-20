@@ -56,6 +56,12 @@
       saturation: 0,
     },
     formatDefaultAngles: {},
+    reframe: {
+      enabled: false,
+      inner_inset_mm: 0.6,
+      border_rgb: [248, 247, 244],
+      export_inner: true,
+    },
     saveSettingsTimer: null,
     settingsLoaded: false,
     autoScanEnabled: true,
@@ -134,6 +140,14 @@
     rotValue: document.getElementById("rot-value"),
     filmAnglesBadge: document.getElementById("film-angles-badge"),
     formatAngleSelects: Array.from(document.querySelectorAll("[data-format-angle]")),
+    reframeBadge: document.getElementById("reframe-badge"),
+    inpReframeEnabled: document.getElementById("inp-reframe-enabled"),
+    reframeControls: document.getElementById("reframe-controls"),
+    inpReframeExportInner: document.getElementById("inp-reframe-export-inner"),
+    inpReframeBorderPreset: document.getElementById("inp-reframe-border-preset"),
+    inpReframeColor: document.getElementById("inp-reframe-color"),
+    inpReframeInset: document.getElementById("inp-reframe-inset"),
+    reframeInsetValue: document.getElementById("reframe-inset-value"),
     inpW: document.getElementById("inp-w"),
     inpH: document.getElementById("inp-h"),
     inpTrim: document.getElementById("inp-trim"),
@@ -492,6 +506,52 @@
     }
   }
 
+  const REFRAME_BORDER_PRESETS = {
+    classic_white: [248, 247, 244],
+    pure_white: [255, 255, 255],
+    matte_black: [18, 18, 20],
+  };
+
+  function rgbToHex(rgb) {
+    const c = (v) => Math.max(0, Math.min(255, Math.round(Number(v) || 0))).toString(16).padStart(2, "0");
+    return `#${c(rgb[0])}${c(rgb[1])}${c(rgb[2])}`;
+  }
+
+  function hexToRgb(hex) {
+    const h = String(hex || "").replace(/^#/, "");
+    if (h.length !== 6) return [248, 247, 244];
+    return [
+      parseInt(h.slice(0, 2), 16) || 0,
+      parseInt(h.slice(2, 4), 16) || 0,
+      parseInt(h.slice(4, 6), 16) || 0,
+    ];
+  }
+
+  function detectReframePreset(rgb) {
+    const key = rgbToHex(rgb).toLowerCase();
+    for (const [name, val] of Object.entries(REFRAME_BORDER_PRESETS)) {
+      if (rgbToHex(val).toLowerCase() === key) return name;
+    }
+    return "custom";
+  }
+
+  function syncReframeUI() {
+    const rf = state.reframe;
+    el.inpReframeEnabled.checked = Boolean(rf.enabled);
+    el.inpReframeExportInner.checked = Boolean(rf.export_inner);
+    el.inpReframeExportInner.disabled = !rf.enabled;
+    el.inpReframeBorderPreset.disabled = !rf.enabled;
+    el.inpReframeColor.disabled = !rf.enabled;
+    el.inpReframeInset.disabled = !rf.enabled;
+    el.reframeControls.classList.toggle("is-disabled", !rf.enabled);
+    el.inpReframeColor.value = rgbToHex(rf.border_rgb);
+    el.inpReframeBorderPreset.value = detectReframePreset(rf.border_rgb);
+    const inset = Number(rf.inner_inset_mm) || 0;
+    el.inpReframeInset.value = inset.toFixed(1);
+    el.reframeInsetValue.textContent = `${inset.toFixed(1)} mm`;
+    el.reframeBadge.textContent = rf.enabled ? (rf.export_inner ? "On + Inner" : "On") : "Off";
+  }
+
   function collectSettingsPayload() {
     const angles = {};
     for (const [k, v] of Object.entries(state.formatDefaultAngles)) {
@@ -516,6 +576,12 @@
       auto_scan_delay_sec: Math.max(3, Math.min(120, Math.round(Number(state.autoScanDelaySec) || 10))),
       gallery_size: state.gallerySize || "large",
       format_default_angles: angles,
+      reframe: {
+        enabled: Boolean(state.reframe.enabled),
+        inner_inset_mm: Math.max(0, Math.min(4, Number(state.reframe.inner_inset_mm) || 0)),
+        border_rgb: [...state.reframe.border_rgb],
+        export_inner: Boolean(state.reframe.export_inner),
+      },
     };
   }
 
@@ -589,8 +655,21 @@
         if (d !== 0) state.formatDefaultAngles[k] = d;
       }
     }
+    if (s.reframe && typeof s.reframe === "object") {
+      state.reframe = {
+        enabled: Boolean(s.reframe.enabled),
+        inner_inset_mm: Number.isFinite(Number(s.reframe.inner_inset_mm))
+          ? Math.max(0, Math.min(4, Number(s.reframe.inner_inset_mm)))
+          : 0.6,
+        border_rgb: Array.isArray(s.reframe.border_rgb) && s.reframe.border_rgb.length === 3
+          ? s.reframe.border_rgb.map((v) => Math.max(0, Math.min(255, Math.round(Number(v) || 0))))
+          : [248, 247, 244],
+        export_inner: s.reframe.export_inner !== false,
+      };
+    }
     syncColorControls();
     syncFilmAnglesUI();
+    syncReframeUI();
   }
 
   function removeCurvePoint(idx) {
@@ -885,6 +964,7 @@
         const url = await invoke("preview_frame", {
           frame: current,
           adjustments: state.adjustments,
+          reframe: state.reframe,
         });
         state.previewUrls.set(current.id, url);
         updateFrameCardImageInPlace(current.id);
@@ -917,10 +997,14 @@
         ...state.adjustments,
         curve_points: clonePoints(state.adjustments.curve_points),
       };
+      const rf = {
+        ...state.reframe,
+        border_rgb: [...state.reframe.border_rgb],
+      };
       await Promise.all(
         snapshot.map(async (f) => {
           try {
-            const url = await invoke("preview_frame", { frame: f, adjustments: adj });
+            const url = await invoke("preview_frame", { frame: f, adjustments: adj, reframe: rf });
             if (seq !== state.previewBatchSeq) return;
             state.previewUrls.set(f.id, url);
             updateFrameCardImageInPlace(f.id);
@@ -1315,8 +1399,13 @@
         media.appendChild(img);
 
         const badge = document.createElement("span");
-        badge.className = "gallery-badge saved";
-        badge.textContent = `Saved · ${Math.round(item.dpi)} DPI`;
+        if (item.is_inner) {
+          badge.className = "gallery-badge inner";
+          badge.textContent = `Borderless Inner · ${Math.round(item.dpi)} DPI`;
+        } else {
+          badge.className = "gallery-badge saved";
+          badge.textContent = `Saved · ${Math.round(item.dpi)} DPI`;
+        }
         media.appendChild(badge);
 
         const zoomBtn = document.createElement("button");
@@ -1390,6 +1479,7 @@
   async function init() {
     setRawBedOpen(false);
     syncColorControls();
+    syncReframeUI();
     if (window.__TAURI__?.event?.listen) {
       try {
         await window.__TAURI__.event.listen("scan-progress", (evt) => {
@@ -1904,6 +1994,48 @@
     });
   }
 
+  el.inpReframeEnabled.addEventListener("change", () => {
+    state.reframe.enabled = el.inpReframeEnabled.checked;
+    syncReframeUI();
+    scheduleSaveSettings(0);
+    scheduleAllPreviews(0, true);
+    notifyUserActivity();
+  });
+
+  el.inpReframeExportInner.addEventListener("change", () => {
+    state.reframe.export_inner = el.inpReframeExportInner.checked;
+    syncReframeUI();
+    scheduleSaveSettings(0);
+    notifyUserActivity();
+  });
+
+  el.inpReframeBorderPreset.addEventListener("change", () => {
+    const preset = REFRAME_BORDER_PRESETS[el.inpReframeBorderPreset.value];
+    if (preset) {
+      state.reframe.border_rgb = [...preset];
+      syncReframeUI();
+      scheduleSaveSettings(0);
+      scheduleAllPreviews(0, true);
+      notifyUserActivity();
+    }
+  });
+
+  el.inpReframeColor.addEventListener("input", () => {
+    state.reframe.border_rgb = hexToRgb(el.inpReframeColor.value);
+    el.inpReframeBorderPreset.value = detectReframePreset(state.reframe.border_rgb);
+    scheduleSaveSettings(250);
+    scheduleAllPreviews(90, true);
+    notifyUserActivity();
+  });
+
+  el.inpReframeInset.addEventListener("input", () => {
+    state.reframe.inner_inset_mm = Math.max(0, Math.min(4, Number(el.inpReframeInset.value) || 0));
+    el.reframeInsetValue.textContent = `${state.reframe.inner_inset_mm.toFixed(1)} mm`;
+    scheduleSaveSettings(250);
+    scheduleAllPreviews(90, true);
+    notifyUserActivity();
+  });
+
   for (const ctrl of [el.prescanDpi, el.bgMode, el.fineDpi, el.bitDepth, el.exportFormat, el.inpPassMode, el.inpPrefix]) {
     ctrl.addEventListener("change", () => {
       if (ctrl === el.fineDpi || ctrl === el.inpPassMode) {
@@ -2005,10 +2137,13 @@
         mergeStrips: el.inpPassMode.value !== "per_frame",
         passMode: el.inpPassMode.value,
         adjustments: state.adjustments,
+        reframe: state.reframe,
       });
       state.prescanScanned = true;
       for (const item of res.saved) {
-        state.savedByFrameId.set(item.frame_id, item);
+        if (!item.is_inner) {
+          state.savedByFrameId.set(item.frame_id, item);
+        }
       }
       state.savedHistory = [...res.saved, ...state.savedHistory];
       setStatus(`Saved ${res.saved.length} scan(s) from ${res.strips_scanned} pass(es) in ${formatDuration(res.elapsed_sec)}`);

@@ -359,6 +359,174 @@ impl ScanImage {
         }
     }
 
+    /// Crop a pixel rectangle safely clamped to image bounds.
+    pub fn crop_rect(&self, x0: u32, y0: u32, width: u32, height: u32) -> Self {
+        let sx0 = x0.min(self.width.saturating_sub(1));
+        let sy0 = y0.min(self.height.saturating_sub(1));
+        let cw = width.max(1).min(self.width - sx0);
+        let ch = height.max(1).min(self.height - sy0);
+        let src_w = self.width as usize;
+        let dst_w = cw as usize;
+        let dst_h = ch as usize;
+
+        let pixels = match &self.pixels {
+            ImagePixels::Rgb8(src) => {
+                let mut dst = vec![0u8; dst_w * dst_h * 3];
+                for y in 0..dst_h {
+                    let s_start = ((sy0 as usize + y) * src_w + sx0 as usize) * 3;
+                    let d_start = y * dst_w * 3;
+                    dst[d_start..d_start + dst_w * 3]
+                        .copy_from_slice(&src[s_start..s_start + dst_w * 3]);
+                }
+                ImagePixels::Rgb8(dst)
+            }
+            ImagePixels::Rgb16(src) => {
+                let mut dst = vec![0u16; dst_w * dst_h * 3];
+                for y in 0..dst_h {
+                    let s_start = ((sy0 as usize + y) * src_w + sx0 as usize) * 3;
+                    let d_start = y * dst_w * 3;
+                    dst[d_start..d_start + dst_w * 3]
+                        .copy_from_slice(&src[s_start..s_start + dst_w * 3]);
+                }
+                ImagePixels::Rgb16(dst)
+            }
+        };
+
+        Self {
+            width: cw,
+            height: ch,
+            dpi: self.dpi,
+            origin_mm: (0.0, 0.0),
+            bit_depth: self.bit_depth,
+            pixels,
+            icc_profile: self.icc_profile.clone(),
+        }
+    }
+
+    /// Resize image to exact pixel dimensions using bilinear interpolation.
+    pub fn resize_exact(&self, new_w: u32, new_h: u32) -> Self {
+        let nw = new_w.max(1);
+        let nh = new_h.max(1);
+        if nw == self.width && nh == self.height {
+            return self.clone();
+        }
+        let scale_x = self.width as f64 / nw as f64;
+        let scale_y = self.height as f64 / nh as f64;
+
+        let pixels = match &self.pixels {
+            ImagePixels::Rgb8(_) => {
+                let mut dst = vec![0u8; nw as usize * nh as usize * 3];
+                for y in 0..nh {
+                    let sy = ((y as f64 + 0.5) * scale_y - 0.5).clamp(0.0, self.height as f64 - 1.0);
+                    let row = y as usize * nw as usize * 3;
+                    for x in 0..nw {
+                        let sx = ((x as f64 + 0.5) * scale_x - 0.5).clamp(0.0, self.width as f64 - 1.0);
+                        let p = sample_bilinear_raw(self, sx, sy);
+                        let idx = row + x as usize * 3;
+                        dst[idx] = p[0].round().clamp(0.0, 255.0) as u8;
+                        dst[idx + 1] = p[1].round().clamp(0.0, 255.0) as u8;
+                        dst[idx + 2] = p[2].round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+                ImagePixels::Rgb8(dst)
+            }
+            ImagePixels::Rgb16(_) => {
+                let mut dst = vec![0u16; nw as usize * nh as usize * 3];
+                for y in 0..nh {
+                    let sy = ((y as f64 + 0.5) * scale_y - 0.5).clamp(0.0, self.height as f64 - 1.0);
+                    let row = y as usize * nw as usize * 3;
+                    for x in 0..nw {
+                        let sx = ((x as f64 + 0.5) * scale_x - 0.5).clamp(0.0, self.width as f64 - 1.0);
+                        let p = sample_bilinear_raw(self, sx, sy);
+                        let idx = row + x as usize * 3;
+                        dst[idx] = p[0].round().clamp(0.0, 65535.0) as u16;
+                        dst[idx + 1] = p[1].round().clamp(0.0, 65535.0) as u16;
+                        dst[idx + 2] = p[2].round().clamp(0.0, 65535.0) as u16;
+                    }
+                }
+                ImagePixels::Rgb16(dst)
+            }
+        };
+
+        Self {
+            width: nw,
+            height: nh,
+            dpi: self.dpi,
+            origin_mm: (0.0, 0.0),
+            bit_depth: self.bit_depth,
+            pixels,
+            icc_profile: self.icc_profile.clone(),
+        }
+    }
+
+    /// Composite `self` at `(dst_x, dst_y)` onto a solid-colored canvas of `(canvas_w, canvas_h)`.
+    pub fn composite_on_solid(
+        &self,
+        canvas_w: u32,
+        canvas_h: u32,
+        dst_x: u32,
+        dst_y: u32,
+        bg_rgb8: [u8; 3],
+    ) -> Self {
+        let cw = canvas_w.max(1) as usize;
+        let ch = canvas_h.max(1) as usize;
+        let dx0 = dst_x as usize;
+        let dy0 = dst_y as usize;
+        let sw = self.width as usize;
+        let sh = self.height as usize;
+
+        let copy_w = sw.min(cw.saturating_sub(dx0));
+        let copy_h = sh.min(ch.saturating_sub(dy0));
+
+        let pixels = match &self.pixels {
+            ImagePixels::Rgb8(src) => {
+                let mut dst = vec![0u8; cw * ch * 3];
+                for p in dst.chunks_exact_mut(3) {
+                    p[0] = bg_rgb8[0];
+                    p[1] = bg_rgb8[1];
+                    p[2] = bg_rgb8[2];
+                }
+                for y in 0..copy_h {
+                    let s_start = y * sw * 3;
+                    let d_start = ((dy0 + y) * cw + dx0) * 3;
+                    dst[d_start..d_start + copy_w * 3]
+                        .copy_from_slice(&src[s_start..s_start + copy_w * 3]);
+                }
+                ImagePixels::Rgb8(dst)
+            }
+            ImagePixels::Rgb16(src) => {
+                let bg16 = [
+                    bg_rgb8[0] as u16 * 257,
+                    bg_rgb8[1] as u16 * 257,
+                    bg_rgb8[2] as u16 * 257,
+                ];
+                let mut dst = vec![0u16; cw * ch * 3];
+                for p in dst.chunks_exact_mut(3) {
+                    p[0] = bg16[0];
+                    p[1] = bg16[1];
+                    p[2] = bg16[2];
+                }
+                for y in 0..copy_h {
+                    let s_start = y * sw * 3;
+                    let d_start = ((dy0 + y) * cw + dx0) * 3;
+                    dst[d_start..d_start + copy_w * 3]
+                        .copy_from_slice(&src[s_start..s_start + copy_w * 3]);
+                }
+                ImagePixels::Rgb16(dst)
+            }
+        };
+
+        Self {
+            width: canvas_w.max(1),
+            height: canvas_h.max(1),
+            dpi: self.dpi,
+            origin_mm: (0.0, 0.0),
+            bit_depth: self.bit_depth,
+            pixels,
+            icc_profile: self.icc_profile.clone(),
+        }
+    }
+
     /// Encode a downscaled preview as a PNG data URL (`data:image/png;base64,...`).
     pub fn encode_png_data_url(&self, max_dim: u32) -> Result<String, ScanError> {
         let mut img = self.to_rgb8_image();

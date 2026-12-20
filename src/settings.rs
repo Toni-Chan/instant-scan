@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::adjust::ColorAdjustments;
 use crate::error::ScanError;
 use crate::formats::InstantFormat;
+use crate::rectify::ReframeOptions;
 
 /// Normalize any angle to a cardinal output rotation in `{-90, 0, 90, 180}`.
 pub fn normalize_cardinal_deg(deg: i16) -> i16 {
@@ -98,6 +99,9 @@ pub struct AppSettings {
     /// Per-film default post-rectification output rotation (`0`, `90`, `-90`, `180`).
     #[serde(default)]
     pub format_default_angles: HashMap<InstantFormat, i16>,
+    /// Global Crop & Reframe settings (strip scanned borders + synthetic frame + borderless inner).
+    #[serde(default)]
+    pub reframe: ReframeOptions,
 }
 
 impl Default for AppSettings {
@@ -117,6 +121,7 @@ impl Default for AppSettings {
             auto_scan_delay_sec: default_auto_scan_delay_sec(),
             gallery_size: default_gallery_size(),
             format_default_angles: HashMap::new(),
+            reframe: ReframeOptions::default(),
         }
     }
 }
@@ -242,6 +247,12 @@ mod tests {
         s.set_default_angle(InstantFormat::InstaxWide, 90);
         s.set_default_angle(InstantFormat::Polaroid600, 270);
         s.set_default_angle(InstantFormat::InstaxMini, 0);
+        s.reframe = ReframeOptions {
+            enabled: true,
+            inner_inset_mm: 0.8,
+            border_rgb: [255, 255, 255],
+            export_inner: true,
+        };
 
         s.save_to_path(&path).unwrap();
         let loaded = AppSettings::load_from_path(&path).unwrap();
@@ -253,5 +264,8 @@ mod tests {
         assert_eq!(loaded.default_angle_for(InstantFormat::InstaxMini), 0);
         assert_eq!(loaded.fine_dpi, 600);
         assert_eq!(loaded.adjustments.curve_points.len(), 4);
+        assert!(loaded.reframe.enabled);
+        assert_eq!(loaded.reframe.border_rgb, [255, 255, 255]);
+        assert!(loaded.reframe.export_inner);
     }
 }

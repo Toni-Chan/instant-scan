@@ -5,12 +5,13 @@ use std::time::Instant;
 
 use instant_scan_core::scanner::virtual_bed::VirtualFlatbedScanner;
 use instant_scan_core::{
-    align_frame_to_inner_window, apply_color_adjustments, detect_frames, discover_scanners,
-    estimate_fine_scan, open_scanner, plan_fine_scans_for_mode, preview_frame_upright_adjusted,
-    rectify_frame_cancellable, save_scan_image, AppSettings, BackendKind, BackgroundMode, BitDepth,
+    align_frame_to_inner_window, companion_output_path, detect_frames, discover_scanners,
+    estimate_fine_scan, open_scanner, plan_fine_scans_for_mode,
+    preview_frame_upright_with_reframe, process_rectified_frame, save_scan_image,
+    write_scan_image_to_path, AppSettings, BackendKind, BackgroundMode, BitDepth,
     ColorAdjustments, DetectOptions, DetectedBackground, DetectedFrame, ExportFormat,
-    ExportOptions, FineScanEstimate, FlatbedScanner, RectifyOptions, ScanError, ScanImage,
-    ScanPassMode, ScanProgress, ScanRequest, ScannerCapabilities, ScannerDescriptor,
+    ExportOptions, FineScanEstimate, FlatbedScanner, RectifyOptions, ReframeOptions, ScanError,
+    ScanImage, ScanPassMode, ScanProgress, ScanRequest, ScannerCapabilities, ScannerDescriptor,
 };
 use serde::Serialize;
 use tauri::{Emitter, Manager};
@@ -98,6 +99,7 @@ struct SavedScanRecord {
     width: u32,
     height: u32,
     dpi: f64,
+    is_inner: bool,
     thumb_data_url: String,
 }
 
@@ -398,6 +400,7 @@ fn redetect_frames(
 fn preview_frame(
     frame: DetectedFrame,
     adjustments: Option<ColorAdjustments>,
+    reframe: Option<ReframeOptions>,
     state: tauri::State<'_, SharedAppState>,
 ) -> Result<String, String> {
     let guard = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
@@ -406,7 +409,8 @@ fn preview_frame(
         .as_ref()
         .ok_or_else(|| "no prescan available".to_string())?;
     let adj = adjustments.unwrap_or_default();
-    preview_frame_upright_adjusted(prescan, &frame, 840, &adj).map_err(map_scan_err)
+    let rf = reframe.unwrap_or_else(|| guard.settings.reframe.clone());
+    preview_frame_upright_with_reframe(prescan, &frame, 840, &adj, &rf).map_err(map_scan_err)
 }
 
 #[tauri::command]
@@ -480,6 +484,7 @@ async fn fine_scan_and_save(
     merge_strips: bool,
     pass_mode: Option<String>,
     adjustments: Option<ColorAdjustments>,
+    reframe: Option<ReframeOptions>,
     app: tauri::AppHandle,
     state: tauri::State<'_, SharedAppState>,
     cancel: tauri::State<'_, CancelController>,
@@ -488,6 +493,7 @@ async fn fine_scan_and_save(
     let export_fmt = ExportFormat::from_name(&format).map_err(map_scan_err)?;
     let out_dir = PathBuf::from(output_dir);
     let adj = adjustments.unwrap_or_default().clamped();
+    let reframe_opts = reframe.map(|r| r.clamped());
     let mode = match pass_mode.as_deref() {
         Some(m) => ScanPassMode::from_name(m),
         None => {
@@ -510,6 +516,10 @@ async fn fine_scan_and_save(
         guard.output_dir = out_dir.clone();
         guard.frames = frames.clone();
         let sec_per_mm_300 = guard.last_sec_per_mm_300;
+        let rf = reframe_opts
+            .clone()
+            .unwrap_or_else(|| guard.settings.reframe.clone())
+            .clamped();
 
         let scanner = guard
             .scanner
@@ -536,7 +546,8 @@ async fn fine_scan_and_save(
         let rectify_opts = RectifyOptions::default();
 
         // Stage 1: complete all scanning, rectification, and adjustments in memory first.
-        let mut ready: Vec<(DetectedFrame, ScanImage)> = Vec::with_capacity(total_frames);
+        let mut ready: Vec<(DetectedFrame, ScanImage, Option<ScanImage>)> =
+            Vec::with_capacity(total_frames);
         let mut done_height_mm = 0.0f64;
         let mut rectified_count = 0usize;
 
@@ -627,10 +638,16 @@ async fn fine_scan_and_save(
                     },
                 );
                 let frame = &frames[fi];
-                let mut rectified = rectify_frame_cancellable(&region, frame, &rectify_opts, &token)
-                    .map_err(map_scan_err)?;
-                apply_color_adjustments(&mut rectified, &adj);
-                ready.push((frame.clone(), rectified));
+                let out = process_rectified_frame(
+                    &region,
+                    frame,
+                    &rectify_opts,
+                    &adj,
+                    &rf,
+                    &token,
+                )
+                .map_err(map_scan_err)?;
+                ready.push((frame.clone(), out.primary, out.inner_content));
             }
         }
 
@@ -647,8 +664,8 @@ async fn fine_scan_and_save(
             prefix,
             format: export_fmt,
         };
-        let mut written_paths: Vec<PathBuf> = Vec::with_capacity(ready.len());
-        let mut saved: Vec<SavedScanRecord> = Vec::with_capacity(ready.len());
+        let mut written_paths: Vec<PathBuf> = Vec::with_capacity(ready.len() * 2);
+        let mut saved: Vec<SavedScanRecord> = Vec::with_capacity(ready.len() * 2);
         let mut seq = 1u32;
 
         let rollback = |paths: &[PathBuf]| {
@@ -657,7 +674,7 @@ async fn fine_scan_and_save(
             }
         };
 
-        for (i, (frame, rectified)) in ready.iter().enumerate() {
+        for (i, (frame, rectified, inner_opt)) in ready.iter().enumerate() {
             if token.load(Ordering::Acquire) {
                 rollback(&written_paths);
                 return Err(CANCELLED_ERR.to_string());
@@ -700,8 +717,39 @@ async fn fine_scan_and_save(
                 width: rectified.width,
                 height: rectified.height,
                 dpi: rectified.dpi,
+                is_inner: false,
                 thumb_data_url: thumb,
             });
+
+            if let Some(inner) = inner_opt {
+                if token.load(Ordering::Acquire) {
+                    rollback(&written_paths);
+                    return Err(CANCELLED_ERR.to_string());
+                }
+                let inner_path = companion_output_path(&path, "inner");
+                if let Err(e) = write_scan_image_to_path(inner, &inner_path, export_fmt) {
+                    rollback(&written_paths);
+                    return Err(map_scan_err(e));
+                }
+                written_paths.push(inner_path.clone());
+                let inner_thumb = match inner.encode_png_data_url(1200) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        rollback(&written_paths);
+                        return Err(map_scan_err(e));
+                    }
+                };
+                saved.push(SavedScanRecord {
+                    frame_id: frame.id.clone(),
+                    label: format!("{} (Inner)", frame.label),
+                    path: inner_path.display().to_string(),
+                    width: inner.width,
+                    height: inner.height,
+                    dpi: inner.dpi,
+                    is_inner: true,
+                    thumb_data_url: inner_thumb,
+                });
+            }
         }
 
         if token.load(Ordering::Acquire) {

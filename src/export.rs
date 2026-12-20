@@ -85,6 +85,38 @@ pub fn next_output_path(
     }
 }
 
+/// Generate a non-overwriting companion path derived from `primary_path`,
+/// e.g. `.../instant_20261220_001_polaroid_600.png` -> `.../instant_20261220_001_polaroid_600_inner.png`.
+pub fn companion_output_path(primary_path: &Path, suffix: &str) -> PathBuf {
+    let parent = primary_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = primary_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("scan");
+    let ext = primary_path.extension().and_then(|e| e.to_str());
+    let clean_suffix = suffix.trim_matches('_');
+
+    let mut attempt = 0u32;
+    loop {
+        let name = if attempt == 0 {
+            match ext {
+                Some(e) => format!("{stem}_{clean_suffix}.{e}"),
+                None => format!("{stem}_{clean_suffix}"),
+            }
+        } else {
+            match ext {
+                Some(e) => format!("{stem}_{clean_suffix}_{attempt}.{e}"),
+                None => format!("{stem}_{clean_suffix}_{attempt}"),
+            }
+        };
+        let candidate = parent.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+        attempt += 1;
+    }
+}
+
 /// Save a `ScanImage` to disk in the requested format (creating `output_dir` if needed).
 pub fn save_scan_image(
     img: &ScanImage,

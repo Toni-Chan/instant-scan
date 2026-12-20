@@ -18,7 +18,8 @@ pub use detect::{
 };
 pub use error::ScanError;
 pub use export::{
-    next_output_path, save_scan_image, write_scan_image_to_path, ExportFormat, ExportOptions,
+    companion_output_path, next_output_path, save_scan_image, write_scan_image_to_path,
+    ExportFormat, ExportOptions,
 };
 pub use formats::{
     match_inner_candidates_mm, match_inner_mm, match_outer_mm, FormatMatch, FormatSpec,
@@ -31,7 +32,8 @@ pub use planner::{
 };
 pub use rectify::{
     align_frame_to_inner_window, preview_frame_upright, preview_frame_upright_adjusted,
-    rectify_frame, rectify_frame_cancellable, RectifyOptions,
+    preview_frame_upright_with_reframe, process_rectified_frame, rectify_frame,
+    rectify_frame_cancellable, ProcessedFrameOutput, RectifyOptions, ReframeOptions,
 };
 pub use scanner::{
     discover_scanners, open_scanner, BackendKind, FlatbedScanner, ScanProgress, ScanRectMm,

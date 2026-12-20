@@ -553,6 +553,12 @@ select:focus, input:focus {
   border-color: rgba(52, 211, 153, 0.45);
 }
 
+.gallery-badge.inner {
+  background: rgba(56, 189, 248, 0.20);
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
 .gallery-badge.preview {
   background: rgba(16, 18, 26, 0.78);
   color: var(--text-dim);
@@ -1001,6 +1007,53 @@ select:focus, input:focus {
   min-width: 0;
   padding: 3px 6px;
   font-size: 11px;
+}
+
+.reframe-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.reframe-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-left: 4px;
+  transition: opacity 0.14s ease;
+}
+
+.reframe-controls.is-disabled {
+  opacity: 0.45;
+}
+
+.reframe-color-row {
+  display: grid;
+  grid-template-columns: 48px 1fr 30px;
+  align-items: center;
+  gap: 6px;
+}
+
+.reframe-label {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.reframe-color-row select {
+  min-width: 0;
+  padding: 3px 6px;
+  font-size: 11px;
+}
+
+.reframe-color-row input[type="color"] {
+  width: 30px;
+  height: 24px;
+  padding: 1px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-2);
+  cursor: pointer;
 }
 
 .frame-list {
