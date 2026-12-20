@@ -76,6 +76,7 @@
         <button id="btn-choose-dir" class="btn btn-secondary" type="button" title="Choose output folder">
           <span id="output-dir-label">~/Pictures/InstantScans</span>
         </button>
+        <button id="btn-cancel" class="btn btn-secondary btn-small" type="button" hidden>Cancel</button>
         <button id="btn-scan-save" class="btn btn-accent" type="button" disabled>Fine Scan &amp; Save</button>
       </div>
     </header>
@@ -127,6 +128,14 @@
               <span id="saturation-value" class="slider-value">0</span>
             </div>
             <input id="inp-saturation" type="range" min="-100" max="100" step="1" value="0" />
+          </div>
+          <div class="auto-scan-row">
+            <label class="toggle-row" for="inp-auto-scan">
+              <input id="inp-auto-scan" type="checkbox" checked />
+              <span>Auto fine scan after</span>
+            </label>
+            <input id="inp-auto-delay" type="number" min="3" max="120" step="1" value="10" aria-label="Auto fine scan delay in seconds" />
+            <span class="auto-scan-unit">s idle</span>
           </div>
         </section>
 

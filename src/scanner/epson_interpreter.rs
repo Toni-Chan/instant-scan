@@ -911,6 +911,20 @@ impl FlatbedScanner for EpsonInterpreterScanner {
     }
 
     fn prescan(&mut self, dpi: u32) -> Result<ScanImage, ScanError> {
+        let never = AtomicBool::new(false);
+        self.prescan_cancellable(dpi, &never)
+    }
+
+    fn scan_region(&mut self, req: &ScanRequest) -> Result<ScanImage, ScanError> {
+        let never = AtomicBool::new(false);
+        self.scan_region_cancellable(req, &never)
+    }
+
+    fn prescan_cancellable(
+        &mut self,
+        dpi: u32,
+        cancel: &AtomicBool,
+    ) -> Result<ScanImage, ScanError> {
         let req = ScanRequest {
             rect_mm: crate::scanner::ScanRectMm::full_bed(
                 self.caps.bed_width_mm,
@@ -920,13 +934,21 @@ impl FlatbedScanner for EpsonInterpreterScanner {
             bit_depth: crate::image_buf::BitDepth::Bits8,
             preview: true,
         };
-        let mut img = self.session.scan_reflective(&req, &self.identity)?;
+        let mut img = self
+            .session
+            .scan_reflective_cancellable(&req, &self.identity, cancel)?;
         img.icc_profile = self.icc_bytes.clone();
         Ok(img)
     }
 
-    fn scan_region(&mut self, req: &ScanRequest) -> Result<ScanImage, ScanError> {
-        let mut img = self.session.scan_reflective(req, &self.identity)?;
+    fn scan_region_cancellable(
+        &mut self,
+        req: &ScanRequest,
+        cancel: &AtomicBool,
+    ) -> Result<ScanImage, ScanError> {
+        let mut img = self
+            .session
+            .scan_reflective_cancellable(req, &self.identity, cancel)?;
         img.icc_profile = self.icc_bytes.clone();
         Ok(img)
     }

@@ -1,5 +1,7 @@
 //! High-resolution edge refinement and rigid bicubic rectification.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::adjust::{apply_color_adjustments, ColorAdjustments};
 use crate::detect::DetectedFrame;
 use crate::error::ScanError;
@@ -29,9 +31,26 @@ pub fn rectify_frame(
     frame: &DetectedFrame,
     opts: &RectifyOptions,
 ) -> Result<ScanImage, ScanError> {
+    let never = AtomicBool::new(false);
+    rectify_frame_cancellable(fine_scan, frame, opts, &never)
+}
+
+/// Rectify a rotated instant print frame with cooperative cancellation checked every 32 rows.
+pub fn rectify_frame_cancellable(
+    fine_scan: &ScanImage,
+    frame: &DetectedFrame,
+    opts: &RectifyOptions,
+    cancel: &AtomicBool,
+) -> Result<ScanImage, ScanError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(ScanError::Cancelled);
+    }
     let mut refined = frame.clone();
     if opts.refine_edges && opts.edge_search_mm > 0.1 {
         refine_frame_edges(fine_scan, &mut refined, opts.edge_search_mm);
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(ScanError::Cancelled);
     }
 
     let out_w_mm = (refined.width_mm - 2.0 * refined.trim_mm).max(5.0);
@@ -49,6 +68,9 @@ pub fn rectify_frame(
         BitDepth::Bits8 => {
             let mut dst = vec![0u8; out_w as usize * out_h as usize * 3];
             for oy in 0..out_h {
+                if oy % 32 == 0 && cancel.load(Ordering::Acquire) {
+                    return Err(ScanError::Cancelled);
+                }
                 let ly = -half_h_mm + (oy as f64 + 0.5) / ppm;
                 let row = oy as usize * out_w as usize * 3;
                 for ox in 0..out_w {
@@ -68,6 +90,9 @@ pub fn rectify_frame(
         BitDepth::Bits16 => {
             let mut dst = vec![0u16; out_w as usize * out_h as usize * 3];
             for oy in 0..out_h {
+                if oy % 32 == 0 && cancel.load(Ordering::Acquire) {
+                    return Err(ScanError::Cancelled);
+                }
                 let ly = -half_h_mm + (oy as f64 + 0.5) / ppm;
                 let row = oy as usize * out_w as usize * 3;
                 for ox in 0..out_w {

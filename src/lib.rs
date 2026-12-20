@@ -24,7 +24,8 @@ pub use formats::{
 pub use image_buf::{BitDepth, ImagePixels, ScanImage, MM_PER_INCH};
 pub use planner::{plan_fine_scans, PlannedScanStrip};
 pub use rectify::{
-    preview_frame_upright, preview_frame_upright_adjusted, rectify_frame, RectifyOptions,
+    preview_frame_upright, preview_frame_upright_adjusted, rectify_frame,
+    rectify_frame_cancellable, RectifyOptions,
 };
 pub use scanner::{
     discover_scanners, open_scanner, BackendKind, FlatbedScanner, ScanRectMm, ScanRequest,

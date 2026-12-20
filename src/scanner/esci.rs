@@ -4,6 +4,8 @@
 //! `Interpreter *.bundle` (`INTWrite`/`INTRead`), a raw USB transport, or an
 //! in-memory mock for offline testing.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::error::ScanError;
 use crate::image_buf::{BitDepth, ScanImage, MM_PER_INCH};
 use crate::scanner::ScanRequest;
@@ -188,6 +190,22 @@ impl<C: EsciChannel> EsciSession<C> {
         req: &ScanRequest,
         id: &EsciIdentity,
     ) -> Result<ScanImage, ScanError> {
+        let never = AtomicBool::new(false);
+        self.scan_reflective_cancellable(req, id, &never)
+    }
+
+    /// Perform a reflective flatbed scan with cooperative cancellation.
+    /// When `cancel` becomes true, sends `CAN` (`0x18`) mid-stream, discards partial data,
+    /// and returns `Err(ScanError::Cancelled)`.
+    pub fn scan_reflective_cancellable(
+        &mut self,
+        req: &ScanRequest,
+        id: &EsciIdentity,
+        cancel: &AtomicBool,
+    ) -> Result<ScanImage, ScanError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanError::Cancelled);
+        }
         let clamped = req.rect_mm.clamp_to_bed(id.bed_width_mm, id.bed_height_mm)?;
         let dpi = req.dpi.max(50);
         let px_per_mm = dpi as f64 / MM_PER_INCH;
@@ -206,7 +224,14 @@ impl<C: EsciChannel> EsciSession<C> {
                 let mut ack2 = [0u8; 1];
                 self.read_exact(&mut ack2)?;
                 if ack2[0] == ACK {
-                    return self.read_fs_g_image(w_px, h_px, dpi as f64, (clamped.x_mm, clamped.y_mm), req.bit_depth);
+                    return self.read_fs_g_image(
+                        w_px,
+                        h_px,
+                        dpi as f64,
+                        (clamped.x_mm, clamped.y_mm),
+                        req.bit_depth,
+                        cancel,
+                    );
                 }
                 if ack2[0] != NAK {
                     return Err(ScanError::Protocol(format!(
@@ -223,7 +248,17 @@ impl<C: EsciChannel> EsciSession<C> {
             // NAK -> fall through to classic ESC/I.
         }
 
-        self.scan_classic(dpi, x_px, y_px, w_px, h_px, (clamped.x_mm, clamped.y_mm), req.bit_depth, req.preview)
+        self.scan_classic(
+            dpi,
+            x_px,
+            y_px,
+            w_px,
+            h_px,
+            (clamped.x_mm, clamped.y_mm),
+            req.bit_depth,
+            req.preview,
+            cancel,
+        )
     }
 
     fn read_fs_g_image(
@@ -233,6 +268,7 @@ impl<C: EsciChannel> EsciSession<C> {
         dpi: f64,
         origin_mm: (f64, f64),
         bit_depth: BitDepth,
+        cancel: &AtomicBool,
     ) -> Result<ScanImage, ScanError> {
         let bytes_per_sample = match bit_depth {
             BitDepth::Bits8 => 1usize,
@@ -242,8 +278,15 @@ impl<C: EsciChannel> EsciSession<C> {
         let expected_bytes = row_bytes * h_px as usize;
         let mut raw = Vec::with_capacity(expected_bytes);
 
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanError::Cancelled);
+        }
         self.channel.write(&[FS, b'G'])?;
         loop {
+            if cancel.load(Ordering::Acquire) {
+                let _ = self.cancel();
+                return Err(ScanError::Cancelled);
+            }
             let mut hdr = [0u8; 14];
             self.read_exact(&mut hdr)?;
             if hdr[0] != STX {
@@ -276,9 +319,16 @@ impl<C: EsciChannel> EsciSession<C> {
                 // End of scan data.
                 break;
             }
+            if cancel.load(Ordering::Acquire) {
+                let _ = self.cancel();
+                return Err(ScanError::Cancelled);
+            }
             self.channel.write(&[ACK])?;
         }
 
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanError::Cancelled);
+        }
         assemble_scan_image(w_px, h_px, dpi, origin_mm, bit_depth, &raw)
     }
 
@@ -293,7 +343,11 @@ impl<C: EsciChannel> EsciSession<C> {
         origin_mm: (f64, f64),
         bit_depth: BitDepth,
         preview: bool,
+        cancel: &AtomicBool,
     ) -> Result<ScanImage, ScanError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanError::Cancelled);
+        }
         let dpi16 = dpi.min(u16::MAX as u32) as u16;
         // ESC R: set main/sub resolution.
         self.channel.write(&[ESC, b'R'])?;
@@ -338,8 +392,15 @@ impl<C: EsciChannel> EsciSession<C> {
             w_px as usize * h_px as usize * 3 * usize::from(bit_depth == BitDepth::Bits16)
                 + w_px as usize * h_px as usize * 3,
         );
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanError::Cancelled);
+        }
         self.channel.write(&[ESC, b'G'])?;
         loop {
+            if cancel.load(Ordering::Acquire) {
+                let _ = self.cancel();
+                return Err(ScanError::Cancelled);
+            }
             let mut hdr = [0u8; 6];
             self.read_exact(&mut hdr)?;
             if hdr[0] != STX {
@@ -360,9 +421,16 @@ impl<C: EsciChannel> EsciSession<C> {
             if status & 0x80 != 0 {
                 break;
             }
+            if cancel.load(Ordering::Acquire) {
+                let _ = self.cancel();
+                return Err(ScanError::Cancelled);
+            }
             self.channel.write(&[ACK])?;
         }
 
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanError::Cancelled);
+        }
         assemble_scan_image(w_px, h_px, dpi as f64, origin_mm, bit_depth, &raw)
     }
 
@@ -705,9 +773,84 @@ mod tests {
         };
         let mut session = EsciSession::new(ch);
         let img = session.scan_reflective(&req, &id).unwrap();
-        match img.pixels {
-            ImagePixels::Rgb8(data) => assert_eq!(data, vec![12, 34, 56]),
-            _ => panic!("expected Rgb8"),
+        assert!(matches!(img.pixels, ImagePixels::Rgb8(data) if data == vec![12, 34, 56]));
+    }
+
+    #[test]
+    fn test_fs_g_cancel_mid_stream_sends_can() {
+        use std::sync::Arc;
+
+        struct CancellingChannel {
+            written: Vec<Vec<u8>>,
+            to_read: VecDeque<u8>,
+            cancel: Arc<AtomicBool>,
+            read_calls: usize,
         }
+
+        impl EsciChannel for CancellingChannel {
+            fn write(&mut self, data: &[u8]) -> Result<(), ScanError> {
+                self.written.push(data.to_vec());
+                Ok(())
+            }
+            fn read(&mut self, buf: &mut [u8]) -> Result<(), ScanError> {
+                self.read_calls += 1;
+                for slot in buf.iter_mut() {
+                    *slot = self
+                        .to_read
+                        .pop_front()
+                        .ok_or_else(|| ScanError::Protocol("mock EOF".into()))?;
+                }
+                // After reading the first block payload (read #4: ack1, ack2, hdr0, row0), trip cancel.
+                if self.read_calls == 4 {
+                    self.cancel.store(true, Ordering::Release);
+                }
+                Ok(())
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut to_read = VecDeque::new();
+        to_read.extend([ACK, ACK]);
+
+        let mut hdr0 = [0u8; 14];
+        hdr0[0] = STX;
+        hdr0[1] = 0x00; // more blocks
+        hdr0[3..7].copy_from_slice(&6u32.to_le_bytes());
+        hdr0[7..11].copy_from_slice(&1u32.to_le_bytes());
+        to_read.extend(hdr0);
+        to_read.extend([10u8, 20, 30, 40, 50, 60]);
+
+        let mut hdr1 = [0u8; 14];
+        hdr1[0] = STX;
+        hdr1[1] = 0x80;
+        hdr1[3..7].copy_from_slice(&6u32.to_le_bytes());
+        hdr1[7..11].copy_from_slice(&1u32.to_le_bytes());
+        to_read.extend(hdr1);
+        to_read.extend([70u8, 80, 90, 100, 110, 120]);
+        to_read.push_back(ACK); // response to CAN
+
+        let ch = CancellingChannel {
+            written: Vec::new(),
+            to_read,
+            cancel: Arc::clone(&cancel),
+            read_calls: 0,
+        };
+        let id = EsciIdentity::default_v600();
+        let req = ScanRequest {
+            rect_mm: crate::scanner::ScanRectMm {
+                x_mm: 0.0,
+                y_mm: 0.0,
+                width_mm: 2.0 / (50.0 / MM_PER_INCH),
+                height_mm: 2.0 / (50.0 / MM_PER_INCH),
+            },
+            dpi: 50,
+            bit_depth: BitDepth::Bits8,
+            preview: false,
+        };
+
+        let mut session = EsciSession::new(ch);
+        let res = session.scan_reflective_cancellable(&req, &id, &cancel);
+        assert!(matches!(res, Err(ScanError::Cancelled)));
+        assert!(session.into_inner().written.iter().any(|w| w == &[CAN]));
     }
 }

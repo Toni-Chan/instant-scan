@@ -4,6 +4,7 @@ pub mod epson_interpreter;
 pub mod virtual_bed;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -97,6 +98,30 @@ pub trait FlatbedScanner: Send {
     fn capabilities(&self) -> ScannerCapabilities;
     fn prescan(&mut self, dpi: u32) -> Result<ScanImage, ScanError>;
     fn scan_region(&mut self, req: &ScanRequest) -> Result<ScanImage, ScanError>;
+    fn prescan_cancellable(&mut self, dpi: u32, cancel: &AtomicBool) -> Result<ScanImage, ScanError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanError::Cancelled);
+        }
+        let img = self.prescan(dpi)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanError::Cancelled);
+        }
+        Ok(img)
+    }
+    fn scan_region_cancellable(
+        &mut self,
+        req: &ScanRequest,
+        cancel: &AtomicBool,
+    ) -> Result<ScanImage, ScanError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanError::Cancelled);
+        }
+        let img = self.scan_region(req)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanError::Cancelled);
+        }
+        Ok(img)
+    }
     fn close(&mut self) -> Result<(), ScanError>;
 }
 

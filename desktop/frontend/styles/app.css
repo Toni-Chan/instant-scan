@@ -156,6 +156,11 @@ select:focus, input:focus {
   filter: brightness(1.08);
 }
 
+.btn-accent.countdown-active {
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35), 0 0 14px rgba(245, 158, 11, 0.25);
+}
+
 .btn-secondary {
   background: var(--surface-2);
   color: var(--text);
@@ -170,6 +175,17 @@ select:focus, input:focus {
   background: rgba(248, 113, 113, 0.12);
   color: var(--danger);
   border-color: rgba(248, 113, 113, 0.35);
+}
+
+#btn-cancel.cancel-active-op {
+  background: rgba(248, 113, 113, 0.16);
+  color: var(--danger);
+  border-color: rgba(248, 113, 113, 0.55);
+  font-weight: 600;
+}
+
+#btn-cancel.cancel-active-op:hover:not(:disabled) {
+  background: rgba(248, 113, 113, 0.28);
 }
 
 #output-dir-label {
@@ -378,6 +394,27 @@ select:focus, input:focus {
 .slider-value {
   font-variant-numeric: tabular-nums;
   color: var(--accent);
+}
+
+.auto-scan-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(43, 48, 62, 0.65);
+}
+
+.auto-scan-row input[type="number"] {
+  width: 54px;
+  padding: 3px 6px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.auto-scan-unit {
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
 }
 
 .frame-list {

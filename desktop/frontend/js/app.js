@@ -27,6 +27,15 @@
       contrast: 0,
       saturation: 0,
     },
+    autoScanEnabled: true,
+    autoScanDelaySec: 10,
+    autoScanRemainingSec: 0,
+    autoScanInterval: null,
+    autoScanDismissed: false,
+    prescanScanned: false,
+    isScanning: false,
+    activeOp: null,
+    cancelling: false,
   };
 
   const el = {
@@ -41,6 +50,7 @@
     exportFormat: document.getElementById("export-format"),
     btnChooseDir: document.getElementById("btn-choose-dir"),
     outputDirLabel: document.getElementById("output-dir-label"),
+    btnCancel: document.getElementById("btn-cancel"),
     btnScanSave: document.getElementById("btn-scan-save"),
     bedMeta: document.getElementById("bed-meta"),
     btnRedetect: document.getElementById("btn-redetect"),
@@ -74,9 +84,104 @@
     inpSaturation: document.getElementById("inp-saturation"),
     saturationValue: document.getElementById("saturation-value"),
     btnResetColor: document.getElementById("btn-reset-color"),
+    inpAutoScan: document.getElementById("inp-auto-scan"),
+    inpAutoDelay: document.getElementById("inp-auto-delay"),
     gallerySummary: document.getElementById("gallery-summary"),
     savedGallery: document.getElementById("saved-gallery"),
   };
+
+  function updateCancelButton() {
+    if (state.activeOp !== null) {
+      el.btnCancel.hidden = false;
+      el.btnCancel.classList.add("cancel-active-op");
+      el.btnCancel.textContent = state.cancelling ? "Cancelling…" : "Cancel";
+      el.btnCancel.disabled = state.cancelling;
+    } else if (state.autoScanInterval !== null) {
+      el.btnCancel.hidden = false;
+      el.btnCancel.classList.remove("cancel-active-op");
+      el.btnCancel.textContent = "Cancel Auto";
+      el.btnCancel.disabled = false;
+    } else {
+      el.btnCancel.hidden = true;
+      el.btnCancel.classList.remove("cancel-active-op");
+      el.btnCancel.textContent = "Cancel";
+      el.btnCancel.disabled = false;
+    }
+  }
+
+  function setBusyControls(busy) {
+    el.btnPrescan.disabled = busy;
+    el.btnOpenFile.disabled = busy;
+    el.scannerSelect.disabled = busy;
+    if (busy) {
+      el.btnScanSave.disabled = true;
+    } else {
+      el.btnScanSave.disabled = !state.frames.some((x) => x.enabled);
+    }
+    updateCancelButton();
+  }
+
+  function isCancelledError(err) {
+    return String(err || "").includes("CANCELLED");
+  }
+
+  function clearAutoScanTimer() {
+    if (state.autoScanInterval !== null) {
+      clearInterval(state.autoScanInterval);
+      state.autoScanInterval = null;
+    }
+    state.autoScanRemainingSec = 0;
+    el.btnScanSave.textContent = "Fine Scan & Save";
+    el.btnScanSave.classList.remove("countdown-active");
+    updateCancelButton();
+  }
+
+  function canArmAutoScan() {
+    return (
+      state.autoScanEnabled &&
+      !state.autoScanDismissed &&
+      !state.prescanScanned &&
+      !state.isScanning &&
+      !state.drag &&
+      Boolean(state.prescan) &&
+      state.frames.some((x) => x.enabled)
+    );
+  }
+
+  function updateAutoScanCountdownUI() {
+    el.btnScanSave.textContent = `Fine Scan & Save (${state.autoScanRemainingSec}s)`;
+    el.btnScanSave.classList.add("countdown-active");
+    updateCancelButton();
+    setStatus(`Auto fine scan in ${state.autoScanRemainingSec}s (interact to reset)…`);
+  }
+
+  function resetAutoScanTimer() {
+    clearAutoScanTimer();
+    if (!canArmAutoScan()) return;
+    state.autoScanRemainingSec = Math.max(3, Math.min(120, Math.round(Number(state.autoScanDelaySec) || 10)));
+    updateAutoScanCountdownUI();
+    state.autoScanInterval = setInterval(() => {
+      if (!canArmAutoScan()) {
+        clearAutoScanTimer();
+        return;
+      }
+      state.autoScanRemainingSec -= 1;
+      if (state.autoScanRemainingSec <= 0) {
+        clearAutoScanTimer();
+        runFineScanAndSave();
+      } else {
+        updateAutoScanCountdownUI();
+      }
+    }, 1000);
+  }
+
+  function notifyUserActivity() {
+    if (canArmAutoScan()) {
+      resetAutoScanTimer();
+    } else if (!state.frames.some((x) => x.enabled)) {
+      clearAutoScanTimer();
+    }
+  }
 
   function formatSigned(val) {
     const n = Math.round(Number(val) || 0);
@@ -244,6 +349,7 @@
   function startDrag(e, frameId, mode, cornerIdx = 0) {
     e.stopPropagation();
     e.preventDefault();
+    clearAutoScanTimer();
     state.selectedId = frameId;
     const frame = selectedFrame();
     if (!frame) return;
@@ -299,6 +405,7 @@
       state.drag = null;
       const f = selectedFrame();
       if (f) schedulePreview(f, 0);
+      notifyUserActivity();
     }
   }
   el.overlaySvg.addEventListener("pointerup", endDrag);
@@ -315,6 +422,7 @@
       chip.addEventListener("click", () => {
         state.selectedId = f.id;
         renderUI();
+        notifyUserActivity();
       });
       el.frameList.appendChild(chip);
     }
@@ -410,6 +518,9 @@
 
   el.scannerSelect.addEventListener("change", async () => {
     const id = el.scannerSelect.value;
+    clearAutoScanTimer();
+    state.prescanScanned = false;
+    state.autoScanDismissed = false;
     setStatus(`Connecting to ${id}…`);
     try {
       state.caps = await invoke("connect_scanner", { id });
@@ -439,8 +550,16 @@
   });
 
   async function runPrescan() {
-    el.btnPrescan.disabled = true;
+    if (state.isScanning) return;
+    clearAutoScanTimer();
+    state.isScanning = true;
+    state.activeOp = "prescan";
+    state.cancelling = false;
+    state.prescanScanned = false;
+    state.autoScanDismissed = false;
+    setBusyControls(true);
     setStatus("Prescanning and detecting frames…");
+    let ok = false;
     try {
       const resp = await invoke("run_prescan", {
         dpi: Number(el.prescanDpi.value),
@@ -457,10 +576,22 @@
       el.bedMeta.textContent = `${resp.bed_width_mm.toFixed(0)} × ${resp.bed_height_mm.toFixed(0)} mm · ${resp.dpi.toFixed(0)} DPI · ${bgLabel}`;
       setStatus(`Detected ${resp.frames.length} instant frame(s)`);
       renderUI();
+      ok = true;
     } catch (err) {
-      setStatus(`Prescan failed: ${err}`);
+      if (isCancelledError(err)) {
+        // Leave existing bed image and frames untouched (never show partial prescans).
+        setStatus("Prescan cancelled");
+      } else {
+        setStatus(`Prescan failed: ${err}`);
+      }
     } finally {
-      el.btnPrescan.disabled = false;
+      state.isScanning = false;
+      state.activeOp = null;
+      state.cancelling = false;
+      setBusyControls(false);
+      if (ok) {
+        resetAutoScanTimer();
+      }
     }
   }
 
@@ -473,6 +604,7 @@
       state.selectedId = frames[0]?.id || null;
       setStatus(`Re-detected ${frames.length} frame(s)`);
       renderUI();
+      notifyUserActivity();
     } catch (err) {
       setStatus(`Re-detect failed: ${err}`);
     }
@@ -498,6 +630,7 @@
     state.frames.push(frame);
     state.selectedId = frame.id;
     renderUI();
+    notifyUserActivity();
   });
 
   el.btnDeleteFrame.addEventListener("click", () => {
@@ -505,6 +638,7 @@
     state.frames = state.frames.filter((f) => f.id !== state.selectedId);
     state.selectedId = state.frames[0]?.id || null;
     renderUI();
+    notifyUserActivity();
   });
 
   el.inpEnabled.addEventListener("change", () => {
@@ -512,6 +646,7 @@
     if (!f) return;
     f.enabled = el.inpEnabled.checked;
     renderUI();
+    notifyUserActivity();
   });
 
   el.inpLabel.addEventListener("input", () => {
@@ -519,6 +654,7 @@
     if (!f) return;
     f.label = el.inpLabel.value;
     renderFrameList();
+    notifyUserActivity();
   });
 
   el.inpFormat.addEventListener("change", () => {
@@ -531,6 +667,7 @@
       f.height_mm = spec.h;
     }
     renderUI();
+    notifyUserActivity();
   });
 
   function rotateSelected(delta) {
@@ -538,6 +675,7 @@
     if (!f) return;
     f.rotation_deg = normAngle(f.rotation_deg + delta);
     renderUI();
+    notifyUserActivity();
   }
   el.btnRotCcw.addEventListener("click", () => rotateSelected(-90));
   el.btnRotCw.addEventListener("click", () => rotateSelected(90));
@@ -550,6 +688,7 @@
     el.rotValue.textContent = `${f.rotation_deg.toFixed(1)}°`;
     renderOverlay();
     schedulePreview(f);
+    notifyUserActivity();
   });
 
   for (const [input, key] of [
@@ -565,25 +704,30 @@
         f[key] = v;
         renderOverlay();
         schedulePreview(f);
+        notifyUserActivity();
       }
     });
   }
 
   el.btnChooseDir.addEventListener("click", async () => {
+    clearAutoScanTimer();
     const chosen = await invoke("pick_output_dir");
     if (chosen) updateOutputDirLabel(chosen);
+    notifyUserActivity();
   });
 
   el.inpContrast.addEventListener("input", () => {
     state.adjustments.contrast = Number(el.inpContrast.value);
     el.contrastValue.textContent = formatSigned(state.adjustments.contrast);
     schedulePreview(selectedFrame());
+    notifyUserActivity();
   });
 
   el.inpSaturation.addEventListener("input", () => {
     state.adjustments.saturation = Number(el.inpSaturation.value);
     el.saturationValue.textContent = formatSigned(state.adjustments.saturation);
     schedulePreview(selectedFrame());
+    notifyUserActivity();
   });
 
   el.btnResetColor.addEventListener("click", () => {
@@ -591,10 +735,69 @@
     state.adjustments.saturation = 0;
     syncColorControls();
     schedulePreview(selectedFrame(), 0);
+    notifyUserActivity();
   });
 
-  el.btnScanSave.addEventListener("click", async () => {
-    el.btnScanSave.disabled = true;
+  for (const ctrl of [el.fineDpi, el.bitDepth, el.exportFormat, el.inpMergeStrips, el.inpPrefix]) {
+    ctrl.addEventListener("change", notifyUserActivity);
+  }
+  el.inpPrefix.addEventListener("input", notifyUserActivity);
+
+  async function handleCancelAction() {
+    if (state.activeOp !== null) {
+      if (state.cancelling) return;
+      state.cancelling = true;
+      updateCancelButton();
+      setStatus("Cancelling…");
+      try {
+        await invoke("cancel_operation");
+      } catch (err) {
+        console.warn("cancel_operation failed:", err);
+      }
+    } else if (state.autoScanInterval !== null) {
+      state.autoScanDismissed = true;
+      clearAutoScanTimer();
+      setStatus("Auto fine scan cancelled for this prescan");
+    }
+  }
+
+  el.btnCancel.addEventListener("click", handleCancelAction);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && (state.activeOp !== null || state.autoScanInterval !== null)) {
+      e.preventDefault();
+      handleCancelAction();
+    }
+  });
+
+  el.inpAutoScan.addEventListener("change", () => {
+    state.autoScanEnabled = el.inpAutoScan.checked;
+    if (state.autoScanEnabled) {
+      state.autoScanDismissed = false;
+      resetAutoScanTimer();
+    } else {
+      clearAutoScanTimer();
+    }
+  });
+
+  for (const evt of ["input", "change"]) {
+    el.inpAutoDelay.addEventListener(evt, () => {
+      const parsed = Math.round(Number(el.inpAutoDelay.value));
+      if (Number.isFinite(parsed)) {
+        state.autoScanDelaySec = Math.max(3, Math.min(120, parsed));
+        if (state.autoScanInterval !== null) {
+          resetAutoScanTimer();
+        }
+      }
+    });
+  }
+
+  async function runFineScanAndSave() {
+    if (state.isScanning || !state.frames.some((x) => x.enabled)) return;
+    clearAutoScanTimer();
+    state.isScanning = true;
+    state.activeOp = "fine_scan";
+    state.cancelling = false;
+    setBusyControls(true);
     setStatus("Fine scanning, rectifying, and saving…");
     try {
       const res = await invoke("fine_scan_and_save", {
@@ -607,6 +810,7 @@
         mergeStrips: el.inpMergeStrips.checked,
         adjustments: state.adjustments,
       });
+      state.prescanScanned = true;
       setStatus(`Saved ${res.saved.length} scan(s) from ${res.strips_scanned} pass(es)`);
       el.gallerySummary.textContent = `${res.saved.length} saved · ${res.strips_scanned} strip pass(es)`;
       el.savedGallery.innerHTML = "";
@@ -624,11 +828,22 @@
         el.savedGallery.appendChild(card);
       }
     } catch (err) {
-      setStatus(`Fine scan failed: ${err}`);
+      if (isCancelledError(err)) {
+        // Never show partial artifacts and do not immediately re-arm auto-scan after explicit cancel.
+        state.autoScanDismissed = true;
+        setStatus("Fine scan cancelled — no partial files saved");
+      } else {
+        setStatus(`Fine scan failed: ${err}`);
+      }
     } finally {
-      el.btnScanSave.disabled = !state.frames.some((x) => x.enabled);
+      state.isScanning = false;
+      state.activeOp = null;
+      state.cancelling = false;
+      setBusyControls(false);
     }
-  });
+  }
+
+  el.btnScanSave.addEventListener("click", runFineScanAndSave);
 
   init();
 })();

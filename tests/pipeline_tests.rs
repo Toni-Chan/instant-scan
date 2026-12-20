@@ -324,3 +324,44 @@ fn macos_interpreter_a1_bundle_loads_and_resolves_symbols() {
         "Interpreter A1 probe failed: {probe:?}"
     );
 }
+
+#[test]
+fn cancellable_virtual_scan_and_rectify_abort_cleanly() {
+    use std::sync::atomic::AtomicBool;
+    use instant_scan_core::{rectify_frame_cancellable, ScanError, ScanRectMm};
+
+    let mut scanner = VirtualFlatbedScanner::from_preset(VirtualBedPreset::DarkMixed);
+    let cancelled = AtomicBool::new(true);
+
+    let prescan_res = scanner.prescan_cancellable(100, &cancelled);
+    assert!(matches!(prescan_res, Err(ScanError::Cancelled)));
+
+    let region_res = scanner.scan_region_cancellable(
+        &ScanRequest {
+            rect_mm: ScanRectMm::full_bed(100.0, 100.0),
+            dpi: 100,
+            bit_depth: BitDepth::Bits8,
+            preview: false,
+        },
+        &cancelled,
+    );
+    assert!(matches!(region_res, Err(ScanError::Cancelled)));
+
+    let fresh = scanner.prescan(100).unwrap();
+    let frame = instant_scan_core::DetectedFrame {
+        id: "f1".into(),
+        label: "F1".into(),
+        format: instant_scan_core::InstantFormat::Polaroid600,
+        center_x_mm: 56.0,
+        center_y_mm: 74.0,
+        width_mm: 88.9,
+        height_mm: 107.95,
+        rotation_deg: 0.0,
+        trim_mm: 0.0,
+        enabled: true,
+        confidence: 1.0,
+        chin_confidence: 1.0,
+    };
+    let rect_res = rectify_frame_cancellable(&fresh, &frame, &RectifyOptions::default(), &cancelled);
+    assert!(matches!(rect_res, Err(ScanError::Cancelled)));
+}

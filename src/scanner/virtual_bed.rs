@@ -1,6 +1,7 @@
 //! Virtual & file-backed flatbed scanner for offline development and testing.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::ScanError;
 use crate::formats::InstantFormat;
@@ -201,10 +202,38 @@ impl FlatbedScanner for VirtualFlatbedScanner {
     }
 
     fn prescan(&mut self, dpi: u32) -> Result<ScanImage, ScanError> {
-        Ok(self.bed.resample_to_dpi(dpi as f64))
+        let never = AtomicBool::new(false);
+        self.prescan_cancellable(dpi, &never)
     }
 
     fn scan_region(&mut self, req: &ScanRequest) -> Result<ScanImage, ScanError> {
+        let never = AtomicBool::new(false);
+        self.scan_region_cancellable(req, &never)
+    }
+
+    fn prescan_cancellable(
+        &mut self,
+        dpi: u32,
+        cancel: &AtomicBool,
+    ) -> Result<ScanImage, ScanError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanError::Cancelled);
+        }
+        let img = self.bed.resample_to_dpi(dpi as f64);
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanError::Cancelled);
+        }
+        Ok(img)
+    }
+
+    fn scan_region_cancellable(
+        &mut self,
+        req: &ScanRequest,
+        cancel: &AtomicBool,
+    ) -> Result<ScanImage, ScanError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanError::Cancelled);
+        }
         let clamped = req
             .rect_mm
             .clamp_to_bed(self.caps.bed_width_mm, self.caps.bed_height_mm)?;
@@ -212,10 +241,14 @@ impl FlatbedScanner for VirtualFlatbedScanner {
         // For synthetic presets, re-render the exact crop natively at the requested DPI so
         // fine scans are razor sharp at 300/600 DPI instead of upsampled from 150 DPI.
         let mut region = if let Some(preset) = self.preset {
-            render_preset_region(preset, clamped, req.dpi as f64)
+            render_preset_region_cancellable(preset, clamped, req.dpi as f64, cancel)?
         } else {
             crop_scan_image(&self.bed, clamped).resample_to_dpi(req.dpi as f64)
         };
+
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanError::Cancelled);
+        }
 
         if req.bit_depth == BitDepth::Bits16 && region.bit_depth == BitDepth::Bits8 {
             if let ImagePixels::Rgb8(src) = &region.pixels {
@@ -271,14 +304,22 @@ fn crop_scan_image(src: &ScanImage, rect: ScanRectMm) -> ScanImage {
 }
 
 pub fn render_preset_bed(preset: VirtualBedPreset, dpi: f64) -> ScanImage {
-    render_preset_region(
+    let never = AtomicBool::new(false);
+    render_preset_region_cancellable(
         preset,
         ScanRectMm::full_bed(BED_WIDTH_MM, BED_HEIGHT_MM),
         dpi,
+        &never,
     )
+    .expect("uncancellable preset render must succeed")
 }
 
-fn render_preset_region(preset: VirtualBedPreset, rect: ScanRectMm, dpi: f64) -> ScanImage {
+fn render_preset_region_cancellable(
+    preset: VirtualBedPreset,
+    rect: ScanRectMm,
+    dpi: f64,
+    cancel: &AtomicBool,
+) -> Result<ScanImage, ScanError> {
     let ppm = dpi / MM_PER_INCH;
     let w = (rect.width_mm * ppm).round().max(1.0) as u32;
     let h = (rect.height_mm * ppm).round().max(1.0) as u32;
@@ -299,6 +340,9 @@ fn render_preset_region(preset: VirtualBedPreset, rect: ScanRectMm, dpi: f64) ->
     let mut data = vec![0u8; w as usize * h as usize * 3];
 
     for py in 0..h {
+        if py % 32 == 0 && cancel.load(Ordering::Acquire) {
+            return Err(ScanError::Cancelled);
+        }
         let bed_y = rect.y_mm + (py as f64 + 0.5) / ppm;
         let row_off = py as usize * w as usize * 3;
         for px in 0..w {
@@ -380,7 +424,7 @@ fn render_preset_region(preset: VirtualBedPreset, rect: ScanRectMm, dpi: f64) ->
         }
     }
 
-    ScanImage::new_rgb8(w, h, dpi, (rect.x_mm, rect.y_mm), data)
+    Ok(ScanImage::new_rgb8(w, h, dpi, (rect.x_mm, rect.y_mm), data))
 }
 
 fn hash_grain(x: u32, y: u32) -> u8 {
