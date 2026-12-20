@@ -101,11 +101,11 @@ pub const KNOWN_EPSON_MODELS: &[EpsonModelSpec] = &[
         supported_dpis: &[75, 100, 150, 300, 600, 1200, 2400, 4800],
     },
     EpsonModelSpec {
-        model_id: "ES0282",
+        model_id: "ES0283",
         product_id: 0x013F,
         name: "EPSON Perfection V39 II",
-        bundle_name: "Interpreter 0282.bundle",
-        icc_name: None,
+        bundle_name: "Interpreter 282.bundle",
+        icc_name: Some("PERV392R.ICC"),
         bed_width_mm: 215.9,
         bed_height_mm: 297.18,
         supported_dpis: &[75, 100, 150, 300, 600, 1200, 2400, 4800],
@@ -183,6 +183,7 @@ struct ParsedHardwareInfo {
     command_type: Option<i64>,
     protocol: Option<i64>,
     interpreter_name: Option<String>,
+    reflective_icc: Option<String>,
 }
 
 fn find_model_plist(model_dir: &Path, model_id: &str) -> Option<PathBuf> {
@@ -230,12 +231,18 @@ fn parse_model_plist(plist_path: &Path) -> ParsedHardwareInfo {
         .get("ESInterpreterName")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let reflective_icc = hw
+        .get("ESProfileName")
+        .and_then(|p| p.get("Reflective"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     ParsedHardwareInfo {
         model_name,
         product_id,
         command_type,
         protocol,
         interpreter_name,
+        reflective_icc,
     }
 }
 
@@ -289,7 +296,11 @@ pub fn discover_installed_epson_models() -> Vec<InstalledEpsonModel> {
                 .or_else(|| find_file_with_prefix(&model_dir, "esfw", ".bin"));
         }
 
-        let icc_path = spec.and_then(|s| s.icc_name).and_then(|icc| {
+        let icc_name = parsed
+            .reflective_icc
+            .as_deref()
+            .or_else(|| spec.and_then(|s| s.icc_name));
+        let icc_path = icc_name.and_then(|icc| {
             let candidate = PathBuf::from("/Library/ColorSync/Profiles").join(icc);
             if candidate.exists() {
                 Some(candidate)
@@ -341,10 +352,12 @@ pub fn discover_installed_bundles() -> Vec<DiscoveredBundle> {
 
 fn find_file_with_prefix(dir: &Path, prefix: &str, suffix: &str) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
+    let pfx = prefix.to_ascii_lowercase();
+    let sfx = suffix.to_ascii_lowercase();
     for entry in entries.flatten() {
         let p = entry.path();
-        let name = p.file_name().and_then(|n| n.to_str())?;
-        if name.starts_with(prefix) && name.ends_with(suffix) {
+        let name = p.file_name().and_then(|n| n.to_str())?.to_ascii_lowercase();
+        if name.starts_with(&pfx) && name.ends_with(&sfx) {
             return Some(p);
         }
     }
@@ -737,10 +750,16 @@ impl NusbBulkTransport {
             .open()
             .wait()
             .map_err(|e| ScanError::Usb(format!("open: {e}")))?;
-        let iface = dev
-            .claim_interface(0)
-            .wait()
-            .map_err(|e| ScanError::Usb(format!("claim_interface(0): {e}")))?;
+        let iface = dev.claim_interface(0).wait().map_err(|e| {
+            let msg = format!("{e}");
+            if msg.contains("0xe00002c5") || msg.to_ascii_lowercase().contains("exclusive") {
+                ScanError::Usb(format!(
+                    "claim_interface(0): {msg} — quit Epson ScanSmart / Epson Scanner Monitor / Event Manager and try again"
+                ))
+            } else {
+                ScanError::Usb(format!("claim_interface(0): {msg}"))
+            }
+        })?;
 
         let mut in_addr = None;
         let mut out_addr = None;
@@ -1085,7 +1104,7 @@ impl EpsonInterpreterScanner {
             bed_width_mm: identity.bed_width_mm,
             bed_height_mm: identity.bed_height_mm,
             supported_dpis,
-            supports_16bit: true,
+            supports_16bit: model_id != "ES0283",
             icc_profile_path: discovered.icc_path,
         };
 

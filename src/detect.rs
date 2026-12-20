@@ -143,12 +143,12 @@ pub fn detect_frames(prescan: &ScanImage, opts: &DetectOptions) -> DetectionResu
         }
     };
 
-    let thresh = match background {
+    let base_thresh = match background {
         DetectedBackground::DarkBacking => (24.0f32).max(5.0 * mad),
         DetectedBackground::WhiteLid => (18.0f32).max(4.5 * mad),
     };
 
-    let mut mask = vec![false; w * h];
+    let mut dist_map = vec![0.0f32; w * h];
     for y in 0..h {
         let row = y * w;
         for x in 0..w {
@@ -156,8 +156,22 @@ pub fn detect_frames(prescan: &ScanImage, opts: &DetectOptions) -> DetectionResu
             let dr = p[0] - bg_rgb[0];
             let dg = p[1] - bg_rgb[1];
             let db = p[2] - bg_rgb[2];
-            let dist = (dr * dr + dg * dg + db * db).sqrt();
-            mask[row + x] = dist > thresh;
+            dist_map[row + x] = (dr * dr + dg * dg + db * db).sqrt();
+        }
+    }
+
+    // Thick instant prints lift a scanner's white foam lid slightly, casting a soft halo
+    // (RGB ~231-240, dist ~20-37) that can merge adjacent prints at a single low threshold.
+    // Sweep a small threshold ladder so halo-bridged prints separate cleanly at higher levels
+    // while keeping low-contrast white-on-white frames detectable at the base level.
+    let mut thresholds = vec![base_thresh];
+    let extra_levels: &[f32] = match background {
+        DetectedBackground::WhiteLid => &[40.0, 58.0, 78.0, 100.0],
+        DetectedBackground::DarkBacking => &[48.0],
+    };
+    for &lvl in extra_levels {
+        if lvl > *thresholds.last().unwrap() + 6.0 {
+            thresholds.push(lvl);
         }
     }
 
@@ -165,106 +179,111 @@ pub fn detect_frames(prescan: &ScanImage, opts: &DetectOptions) -> DetectionResu
     // On dark backing close slightly wider to bridge dark photo interiors touching the border edge.
     let close_r = ((1.4 * ppm).round() as i32).clamp(1, 8);
     let open_r = ((0.8 * ppm).round() as i32).clamp(1, 5);
-    let mask = morph_close(&mask, w, h, close_r);
-    let mask = morph_open(&mask, w, h, open_r);
-
-    let components = connected_components(&mask, w, h);
     let px_area_mm2 = 1.0 / (ppm * ppm);
 
     let mut candidates = Vec::new();
     let bed_w_mm = prescan.width_mm();
     let bed_h_mm = prescan.height_mm();
 
-    for comp in components {
-        let area_mm2 = comp.count as f64 * px_area_mm2;
-        if area_mm2 < opts.min_area_mm2 || area_mm2 > 22000.0 {
-            continue;
-        }
-        if comp.boundary_pts.len() < 8 {
-            continue;
-        }
-        let pts_mm: Vec<(f64, f64)> = comp
-            .boundary_pts
-            .iter()
-            .map(|&(px, py)| prescan.px_to_mm(px as f64 + 0.5, py as f64 + 0.5))
-            .collect();
-        let hull = convex_hull(&pts_mm);
-        if hull.len() < 4 {
-            continue;
-        }
-        let obb = min_area_rect(&hull);
-        if obb.width_mm < 25.0 || obb.height_mm < 25.0 {
-            continue;
-        }
+    for thresh in thresholds {
+        let mask: Vec<bool> = dist_map.iter().map(|&d| d > thresh).collect();
+        let mask = morph_close(&mask, w, h, close_r);
+        let mask = morph_open(&mask, w, h, open_r);
+        let components = connected_components(&mask, w, h);
 
-        // First try matching outer frame dimensions directly.
-        if let Some(m) = match_outer_mm(obb.width_mm, obb.height_mm, opts.size_tolerance) {
-            let base_angle = if m.axes_swapped {
-                obb.angle_deg + 90.0
-            } else {
-                obb.angle_deg
-            };
-            let (best_angle, chin_conf) = orient_by_chin(
-                prescan,
-                obb.center_x_mm,
-                obb.center_y_mm,
-                base_angle,
-                &m.spec,
-            );
-            let conf = ((1.0 - m.rel_error / (opts.size_tolerance * 1.5)).clamp(0.25, 1.0)) as f32;
-            candidates.push(DetectedFrame {
-                id: String::new(),
-                label: String::new(),
-                format: m.spec.format,
-                center_x_mm: obb.center_x_mm,
-                center_y_mm: obb.center_y_mm,
-                width_mm: m.spec.outer_w_mm,
-                height_mm: m.spec.outer_h_mm,
-                rotation_deg: normalize_angle_deg(best_angle),
-                trim_mm: 0.0,
-                enabled: true,
-                confidence: conf,
-                chin_confidence: chin_conf,
-            });
-            continue;
-        }
-
-        // On WhiteLid (or fallback), the segmented blob may be the inner glossy photo window
-        // of a white-bordered instant print. Expand to the outer frame by scoring the 4 directions.
-        let inner_matches =
-            match_inner_candidates_mm(obb.width_mm, obb.height_mm, opts.size_tolerance);
-        if !inner_matches.is_empty() {
-            if let Some(expanded) = expand_inner_window_to_frame(
-                prescan,
-                &obb,
-                &inner_matches,
-                bed_w_mm,
-                bed_h_mm,
-                background,
-            ) {
-                candidates.push(expanded);
+        for comp in components {
+            let area_mm2 = comp.count as f64 * px_area_mm2;
+            if area_mm2 < opts.min_area_mm2 || area_mm2 > 22000.0 {
                 continue;
             }
-        }
+            if comp.boundary_pts.len() < 8 {
+                continue;
+            }
+            let pts_mm: Vec<(f64, f64)> = comp
+                .boundary_pts
+                .iter()
+                .map(|&(px, py)| prescan.px_to_mm(px as f64 + 0.5, py as f64 + 0.5))
+                .collect();
+            let hull = convex_hull(&pts_mm);
+            if hull.len() < 4 {
+                continue;
+            }
+            let obb = min_area_rect(&hull);
+            if obb.width_mm < 25.0 || obb.height_mm < 25.0 {
+                continue;
+            }
+            let rect_area = obb.width_mm * obb.height_mm;
+            let fill_ratio = (area_mm2 / rect_area).clamp(0.0, 1.0);
 
-        // Fallback: keep large rectangular blobs as Custom only if strongly rectangular.
-        let rect_area = obb.width_mm * obb.height_mm;
-        let fill_ratio = (area_mm2 / rect_area).clamp(0.0, 1.0);
-        if area_mm2 >= 2600.0 && area_mm2 <= 16000.0 && fill_ratio >= 0.72 {
-            candidates.push(DetectedFrame {
-                id: String::new(),
-                label: String::new(),
-                format: InstantFormat::Custom,
-                center_x_mm: obb.center_x_mm,
-                center_y_mm: obb.center_y_mm,
-                width_mm: obb.width_mm,
-                height_mm: obb.height_mm,
-                rotation_deg: normalize_angle_deg(obb.angle_deg),
-                trim_mm: 0.0,
-                enabled: true,
-                confidence: 0.35,
-                chin_confidence: 0.0,
-            });
+            // First try matching outer frame dimensions directly.
+            if let Some(m) = match_outer_mm(obb.width_mm, obb.height_mm, opts.size_tolerance) {
+                let base_angle = if m.axes_swapped {
+                    obb.angle_deg + 90.0
+                } else {
+                    obb.angle_deg
+                };
+                let (best_angle, chin_conf) = orient_by_chin(
+                    prescan,
+                    obb.center_x_mm,
+                    obb.center_y_mm,
+                    base_angle,
+                    &m.spec,
+                );
+                let conf = ((1.0 - m.rel_error / (opts.size_tolerance * 1.5))
+                    * (0.85 + 0.15 * fill_ratio))
+                    .clamp(0.30, 1.0) as f32;
+                candidates.push(DetectedFrame {
+                    id: String::new(),
+                    label: String::new(),
+                    format: m.spec.format,
+                    center_x_mm: obb.center_x_mm,
+                    center_y_mm: obb.center_y_mm,
+                    width_mm: m.spec.outer_w_mm,
+                    height_mm: m.spec.outer_h_mm,
+                    rotation_deg: normalize_angle_deg(best_angle),
+                    trim_mm: 0.0,
+                    enabled: true,
+                    confidence: conf,
+                    chin_confidence: chin_conf,
+                });
+                continue;
+            }
+
+            // On WhiteLid (or fallback), the segmented blob may be the inner glossy photo window
+            // of a white-bordered instant print. Expand to the outer frame by scoring the 4 directions.
+            let inner_matches =
+                match_inner_candidates_mm(obb.width_mm, obb.height_mm, opts.size_tolerance);
+            if !inner_matches.is_empty() {
+                if let Some(expanded) = expand_inner_window_to_frame(
+                    prescan,
+                    &obb,
+                    &inner_matches,
+                    bed_w_mm,
+                    bed_h_mm,
+                    background,
+                ) {
+                    candidates.push(expanded);
+                    continue;
+                }
+            }
+
+            // Fallback: keep large rectangular blobs as Custom only if strongly rectangular.
+            if area_mm2 >= 2600.0 && area_mm2 <= 16000.0 && fill_ratio >= 0.72 {
+                candidates.push(DetectedFrame {
+                    id: String::new(),
+                    label: String::new(),
+                    format: InstantFormat::Custom,
+                    center_x_mm: obb.center_x_mm,
+                    center_y_mm: obb.center_y_mm,
+                    width_mm: obb.width_mm,
+                    height_mm: obb.height_mm,
+                    rotation_deg: normalize_angle_deg(obb.angle_deg),
+                    trim_mm: 0.0,
+                    enabled: true,
+                    confidence: 0.35,
+                    chin_confidence: 0.0,
+                });
+            }
         }
     }
 
@@ -538,7 +557,7 @@ fn expand_inner_window_to_frame(
 
             if best.as_ref().map_or(true, |(s, _)| total > *s) {
                 let mut f = frame;
-                f.confidence = ((0.65 + (total / 120.0)).clamp(0.4, 0.96)) as f32;
+                f.confidence = ((0.65 + (total / 120.0)).clamp(0.40, 0.90)) as f32;
                 f.chin_confidence = ((chin_uniformity + edge_score) / 40.0).clamp(0.2, 1.0) as f32;
                 best = Some((total, f));
             }
@@ -910,4 +929,87 @@ fn min_area_rect(hull: &[(f64, f64)]) -> MinAreaRect {
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image_buf::MM_PER_INCH;
+
+    #[test]
+    fn detects_two_polaroids_bridged_by_white_lid_shadow_halo() {
+        let dpi = 50.0;
+        let ppm = dpi / MM_PER_INCH;
+        let w = (215.9 * ppm).round() as u32;
+        let h = (297.2 * ppm).round() as u32;
+        let mut data = vec![0u8; (w * h * 3) as usize];
+
+        // Fill white foam lid (252, 253, 253).
+        for px in data.chunks_exact_mut(3) {
+            px[0] = 252;
+            px[1] = 253;
+            px[2] = 253;
+        }
+
+        let draw_print = |buf: &mut [u8], cx_mm: f64, cy_mm: f64, angle_deg: f64| {
+            let spec = InstantFormat::Polaroid600.spec().unwrap();
+            let hw = spec.outer_w_mm * 0.5;
+            let hh = spec.outer_h_mm * 0.5;
+            let inner_y0 = -hh + spec.border_top_mm;
+            let inner_y1 = hh - spec.border_bottom_mm;
+            let inner_hw = spec.inner_w_mm * 0.5;
+            let rad = angle_deg.to_radians();
+            let (sin_a, cos_a) = rad.sin_cos();
+
+            for y in 0..h {
+                for x in 0..w {
+                    let bx = (x as f64 + 0.5) / ppm;
+                    let by = (y as f64 + 0.5) / ppm;
+                    let dx = bx - cx_mm;
+                    let dy = by - cy_mm;
+                    let lx = dx * cos_a + dy * sin_a;
+                    let ly = -dx * sin_a + dy * cos_a;
+                    let idx = (y * w + x) as usize * 3;
+                    if lx.abs() <= hw && ly.abs() <= hh {
+                        if lx.abs() <= inner_hw && ly >= inner_y0 && ly <= inner_y1 {
+                            buf[idx] = 60;
+                            buf[idx + 1] = 30;
+                            buf[idx + 2] = 35;
+                        } else {
+                            buf[idx] = 182;
+                            buf[idx + 1] = 193;
+                            buf[idx + 2] = 186;
+                        }
+                    } else if lx.abs() <= hw + 14.0 && ly.abs() <= hh + 14.0 {
+                        // Soft lid-lift shadow halo bridging adjacent prints.
+                        buf[idx] = 235;
+                        buf[idx + 1] = 235;
+                        buf[idx + 2] = 235;
+                    }
+                }
+            }
+        };
+
+        // Two upside-down Polaroid 600 prints whose shadow halos overlap in the middle.
+        draw_print(&mut data, 55.0, 62.0, 180.0);
+        draw_print(&mut data, 138.0, 165.0, 155.0);
+
+        let img = ScanImage::new_rgb8(w, h, dpi, (0.0, 0.0), data);
+        let res = detect_frames(&img, &DetectOptions::default());
+        assert_eq!(res.background, DetectedBackground::WhiteLid);
+        assert_eq!(res.frames.len(), 2, "frames: {:?}", res.frames);
+        for f in &res.frames {
+            assert_eq!(f.format, InstantFormat::Polaroid600);
+        }
+        assert!(
+            (normalize_angle_deg(res.frames[0].rotation_deg - 180.0)).abs() < 4.0,
+            "frame 0 rotation={}",
+            res.frames[0].rotation_deg
+        );
+        assert!(
+            (normalize_angle_deg(res.frames[1].rotation_deg - 155.0)).abs() < 4.0,
+            "frame 1 rotation={}",
+            res.frames[1].rotation_deg
+        );
+    }
 }
