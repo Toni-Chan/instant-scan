@@ -1,0 +1,31 @@
+[package]
+name = "instant-scan-desktop"
+version = "0.1.0"
+description = "Tauri 2 desktop app for Polaroid / Instax instant print flatbed scanning"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+name = "instant_scan_desktop_lib"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "instant-scan-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = "0.15"
+base64 = "0.23"
+instant-scan-core = { path = "../..", features = ["usb", "epson-interpreter"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

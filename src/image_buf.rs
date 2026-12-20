@@ -1,0 +1,334 @@
+use std::io::Cursor;
+
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use image::{DynamicImage, ImageFormat, RgbImage};
+use serde::{Deserialize, Serialize};
+
+use crate::error::ScanError;
+
+pub const MM_PER_INCH: f64 = 25.4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BitDepth {
+    #[serde(rename = "8")]
+    Bits8,
+    #[serde(rename = "16")]
+    Bits16,
+}
+
+impl BitDepth {
+    pub fn bits(self) -> u8 {
+        match self {
+            Self::Bits8 => 8,
+            Self::Bits16 => 16,
+        }
+    }
+
+    pub fn from_bits(bits: u8) -> Result<Self, ScanError> {
+        match bits {
+            8 => Ok(Self::Bits8),
+            16 => Ok(Self::Bits16),
+            other => Err(ScanError::Protocol(format!("unsupported bit depth: {other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ImagePixels {
+    Rgb8(Vec<u8>),
+    Rgb16(Vec<u16>),
+}
+
+/// An RGB flatbed scan (full bed or cropped region) with physical millimeter calibration.
+#[derive(Debug, Clone)]
+pub struct ScanImage {
+    pub width: u32,
+    pub height: u32,
+    pub dpi: f64,
+    /// Top-left origin of this image on the flatbed, in millimeters.
+    pub origin_mm: (f64, f64),
+    pub bit_depth: BitDepth,
+    pub pixels: ImagePixels,
+    pub icc_profile: Option<Vec<u8>>,
+}
+
+impl ScanImage {
+    pub fn new_rgb8(
+        width: u32,
+        height: u32,
+        dpi: f64,
+        origin_mm: (f64, f64),
+        data: Vec<u8>,
+    ) -> Self {
+        debug_assert_eq!(data.len(), width as usize * height as usize * 3);
+        Self {
+            width,
+            height,
+            dpi,
+            origin_mm,
+            bit_depth: BitDepth::Bits8,
+            pixels: ImagePixels::Rgb8(data),
+            icc_profile: None,
+        }
+    }
+
+    pub fn new_rgb16(
+        width: u32,
+        height: u32,
+        dpi: f64,
+        origin_mm: (f64, f64),
+        data: Vec<u16>,
+    ) -> Self {
+        debug_assert_eq!(data.len(), width as usize * height as usize * 3);
+        Self {
+            width,
+            height,
+            dpi,
+            origin_mm,
+            bit_depth: BitDepth::Bits16,
+            pixels: ImagePixels::Rgb16(data),
+            icc_profile: None,
+        }
+    }
+
+    #[inline]
+    pub fn px_per_mm(&self) -> f64 {
+        self.dpi / MM_PER_INCH
+    }
+
+    #[inline]
+    pub fn width_mm(&self) -> f64 {
+        self.width as f64 / self.px_per_mm()
+    }
+
+    #[inline]
+    pub fn height_mm(&self) -> f64 {
+        self.height as f64 / self.px_per_mm()
+    }
+
+    #[inline]
+    pub fn mm_to_px(&self, x_mm: f64, y_mm: f64) -> (f64, f64) {
+        let ppm = self.px_per_mm();
+        ((x_mm - self.origin_mm.0) * ppm, (y_mm - self.origin_mm.1) * ppm)
+    }
+
+    #[inline]
+    pub fn px_to_mm(&self, x_px: f64, y_px: f64) -> (f64, f64) {
+        let ppm = self.px_per_mm();
+        (self.origin_mm.0 + x_px / ppm, self.origin_mm.1 + y_px / ppm)
+    }
+
+    /// Read pixel `(x, y)` normalized to `[0.0, 255.0]` RGB floats (clamped to bounds).
+    #[inline]
+    pub fn pixel_rgb_f32(&self, x: i32, y: i32) -> [f32; 3] {
+        let cx = x.clamp(0, self.width as i32 - 1) as usize;
+        let cy = y.clamp(0, self.height as i32 - 1) as usize;
+        let idx = (cy * self.width as usize + cx) * 3;
+        match &self.pixels {
+            ImagePixels::Rgb8(buf) => [buf[idx] as f32, buf[idx + 1] as f32, buf[idx + 2] as f32],
+            ImagePixels::Rgb16(buf) => [
+                buf[idx] as f32 / 257.0,
+                buf[idx + 1] as f32 / 257.0,
+                buf[idx + 2] as f32 / 257.0,
+            ],
+        }
+    }
+
+    /// Read pixel `(x, y)` in raw channel range (`0..=255` for 8-bit, `0..=65535` for 16-bit).
+    #[inline]
+    pub fn pixel_raw_f64(&self, x: i32, y: i32) -> [f64; 3] {
+        let cx = x.clamp(0, self.width as i32 - 1) as usize;
+        let cy = y.clamp(0, self.height as i32 - 1) as usize;
+        let idx = (cy * self.width as usize + cx) * 3;
+        match &self.pixels {
+            ImagePixels::Rgb8(buf) => [buf[idx] as f64, buf[idx + 1] as f64, buf[idx + 2] as f64],
+            ImagePixels::Rgb16(buf) => [buf[idx] as f64, buf[idx + 1] as f64, buf[idx + 2] as f64],
+        }
+    }
+
+    /// Sample normalized RGB `[0.0, 255.0]` with bilinear interpolation at floating pixel coordinates.
+    #[inline]
+    pub fn sample_rgb_f32_bilinear(&self, x: f64, y: f64) -> Option<[f32; 3]> {
+        if x < -0.5 || y < -0.5 || x > (self.width as f64 - 0.5) || y > (self.height as f64 - 0.5) {
+            return None;
+        }
+        let x0 = x.floor() as i32;
+        let y0 = y.floor() as i32;
+        let fx = (x - x0 as f64) as f32;
+        let fy = (y - y0 as f64) as f32;
+
+        let p00 = self.pixel_rgb_f32(x0, y0);
+        let p10 = self.pixel_rgb_f32(x0 + 1, y0);
+        let p01 = self.pixel_rgb_f32(x0, y0 + 1);
+        let p11 = self.pixel_rgb_f32(x0 + 1, y0 + 1);
+
+        let mut out = [0.0f32; 3];
+        for c in 0..3 {
+            let top = p00[c] + (p10[c] - p00[c]) * fx;
+            let bot = p01[c] + (p11[c] - p01[c]) * fx;
+            out[c] = top + (bot - top) * fy;
+        }
+        Some(out)
+    }
+
+    /// Convert to an 8-bit `image::RgbImage`.
+    pub fn to_rgb8_image(&self) -> RgbImage {
+        match &self.pixels {
+            ImagePixels::Rgb8(buf) => RgbImage::from_raw(self.width, self.height, buf.clone())
+                .expect("ScanImage buffer size mismatch"),
+            ImagePixels::Rgb16(buf) => {
+                let mut out = Vec::with_capacity(buf.len());
+                for &v in buf {
+                    out.push((v >> 8) as u8);
+                }
+                RgbImage::from_raw(self.width, self.height, out)
+                    .expect("ScanImage buffer size mismatch")
+            }
+        }
+    }
+
+    /// Resample to a target DPI using area averaging (downscale) or bilinear sampling (upscale).
+    pub fn resample_to_dpi(&self, target_dpi: f64) -> Self {
+        if (target_dpi - self.dpi).abs() < 0.01 {
+            return self.clone();
+        }
+        let scale = target_dpi / self.dpi;
+        let new_w = ((self.width as f64 * scale).round() as u32).max(1);
+        let new_h = ((self.height as f64 * scale).round() as u32).max(1);
+        let actual_dpi = self.dpi * (new_w as f64 / self.width as f64);
+
+        let inv_x = self.width as f64 / new_w as f64;
+        let inv_y = self.height as f64 / new_h as f64;
+
+        let pixels = match &self.pixels {
+            ImagePixels::Rgb8(src) => {
+                let mut dst = vec![0u8; new_w as usize * new_h as usize * 3];
+                if inv_x > 1.2 || inv_y > 1.2 {
+                    // Box/area average for clean alias-free downsampling.
+                    for oy in 0..new_h {
+                        let y0 = ((oy as f64 * inv_y).floor() as u32).min(self.height - 1);
+                        let y1 = (((oy + 1) as f64 * inv_y).ceil() as u32).clamp(y0 + 1, self.height);
+                        for ox in 0..new_w {
+                            let x0 = ((ox as f64 * inv_x).floor() as u32).min(self.width - 1);
+                            let x1 = (((ox + 1) as f64 * inv_x).ceil() as u32).clamp(x0 + 1, self.width);
+                            let mut sum = [0u64; 3];
+                            let mut count = 0u64;
+                            for y in y0..y1 {
+                                let row = y as usize * self.width as usize * 3;
+                                for x in x0..x1 {
+                                    let idx = row + x as usize * 3;
+                                    sum[0] += src[idx] as u64;
+                                    sum[1] += src[idx + 1] as u64;
+                                    sum[2] += src[idx + 2] as u64;
+                                    count += 1;
+                                }
+                            }
+                            let didx = (oy as usize * new_w as usize + ox as usize) * 3;
+                            dst[didx] = (sum[0] / count) as u8;
+                            dst[didx + 1] = (sum[1] / count) as u8;
+                            dst[didx + 2] = (sum[2] / count) as u8;
+                        }
+                    }
+                } else {
+                    for oy in 0..new_h {
+                        let sy = (oy as f64 + 0.5) * inv_y - 0.5;
+                        for ox in 0..new_w {
+                            let sx = (ox as f64 + 0.5) * inv_x - 0.5;
+                            let rgb = sample_bilinear_raw(self, sx, sy);
+                            let didx = (oy as usize * new_w as usize + ox as usize) * 3;
+                            dst[didx] = rgb[0].round().clamp(0.0, 255.0) as u8;
+                            dst[didx + 1] = rgb[1].round().clamp(0.0, 255.0) as u8;
+                            dst[didx + 2] = rgb[2].round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+                ImagePixels::Rgb8(dst)
+            }
+            ImagePixels::Rgb16(src) => {
+                let mut dst = vec![0u16; new_w as usize * new_h as usize * 3];
+                if inv_x > 1.2 || inv_y > 1.2 {
+                    for oy in 0..new_h {
+                        let y0 = ((oy as f64 * inv_y).floor() as u32).min(self.height - 1);
+                        let y1 = (((oy + 1) as f64 * inv_y).ceil() as u32).clamp(y0 + 1, self.height);
+                        for ox in 0..new_w {
+                            let x0 = ((ox as f64 * inv_x).floor() as u32).min(self.width - 1);
+                            let x1 = (((ox + 1) as f64 * inv_x).ceil() as u32).clamp(x0 + 1, self.width);
+                            let mut sum = [0u64; 3];
+                            let mut count = 0u64;
+                            for y in y0..y1 {
+                                let row = y as usize * self.width as usize * 3;
+                                for x in x0..x1 {
+                                    let idx = row + x as usize * 3;
+                                    sum[0] += src[idx] as u64;
+                                    sum[1] += src[idx + 1] as u64;
+                                    sum[2] += src[idx + 2] as u64;
+                                    count += 1;
+                                }
+                            }
+                            let didx = (oy as usize * new_w as usize + ox as usize) * 3;
+                            dst[didx] = (sum[0] / count) as u16;
+                            dst[didx + 1] = (sum[1] / count) as u16;
+                            dst[didx + 2] = (sum[2] / count) as u16;
+                        }
+                    }
+                } else {
+                    for oy in 0..new_h {
+                        let sy = (oy as f64 + 0.5) * inv_y - 0.5;
+                        for ox in 0..new_w {
+                            let sx = (ox as f64 + 0.5) * inv_x - 0.5;
+                            let rgb = sample_bilinear_raw(self, sx, sy);
+                            let didx = (oy as usize * new_w as usize + ox as usize) * 3;
+                            dst[didx] = rgb[0].round().clamp(0.0, 65535.0) as u16;
+                            dst[didx + 1] = rgb[1].round().clamp(0.0, 65535.0) as u16;
+                            dst[didx + 2] = rgb[2].round().clamp(0.0, 65535.0) as u16;
+                        }
+                    }
+                }
+                ImagePixels::Rgb16(dst)
+            }
+        };
+
+        Self {
+            width: new_w,
+            height: new_h,
+            dpi: actual_dpi,
+            origin_mm: self.origin_mm,
+            bit_depth: self.bit_depth,
+            pixels,
+            icc_profile: self.icc_profile.clone(),
+        }
+    }
+
+    /// Encode a downscaled preview as a PNG data URL (`data:image/png;base64,...`).
+    pub fn encode_png_data_url(&self, max_dim: u32) -> Result<String, ScanError> {
+        let mut img = self.to_rgb8_image();
+        let longest = img.width().max(img.height());
+        if max_dim > 0 && longest > max_dim {
+            let scale = max_dim as f64 / longest as f64;
+            let nw = ((img.width() as f64 * scale).round() as u32).max(1);
+            let nh = ((img.height() as f64 * scale).round() as u32).max(1);
+            img = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
+        }
+        let mut buf = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(img).write_to(&mut buf, ImageFormat::Png)?;
+        Ok(format!("data:image/png;base64,{}", BASE64.encode(buf.into_inner())))
+    }
+}
+
+fn sample_bilinear_raw(img: &ScanImage, x: f64, y: f64) -> [f64; 3] {
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x0 as f64;
+    let fy = y - y0 as f64;
+    let p00 = img.pixel_raw_f64(x0, y0);
+    let p10 = img.pixel_raw_f64(x0 + 1, y0);
+    let p01 = img.pixel_raw_f64(x0, y0 + 1);
+    let p11 = img.pixel_raw_f64(x0 + 1, y0 + 1);
+    let mut out = [0.0; 3];
+    for c in 0..3 {
+        let top = p00[c] + (p10[c] - p00[c]) * fx;
+        let bot = p01[c] + (p11[c] - p01[c]) * fx;
+        out[c] = top + (bot - top) * fy;
+    }
+    out
+}

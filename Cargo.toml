@@ -1,0 +1,38 @@
+[package]
+name = "instant-scan-core"
+version = "0.1.0"
+edition = "2021"
+description = "Direct flatbed instant-print (Polaroid / Instax) scanning, frame detection, and rectification"
+license = "MIT"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = ["usb", "epson-interpreter"]
+usb = ["dep:nusb"]
+epson-interpreter = []
+
+[[bin]]
+name = "instant-scan"
+path = "src/bin/instant_scan.rs"
+
+[[bin]]
+name = "v600-probe"
+path = "src/bin/v600_probe.rs"
+required-features = ["usb", "epson-interpreter"]
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+base64 = "0.23"
+nusb = { version = "0.2", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

@@ -1,0 +1,713 @@
+//! Pure-Rust Epson ESC/I & FS/I reflective flatbed protocol state machine.
+//!
+//! Runs over any bidirectional [`EsciChannel`] — either a native macOS Epson
+//! `Interpreter *.bundle` (`INTWrite`/`INTRead`), a raw USB transport, or an
+//! in-memory mock for offline testing.
+
+use crate::error::ScanError;
+use crate::image_buf::{BitDepth, ScanImage, MM_PER_INCH};
+use crate::scanner::ScanRequest;
+
+pub const ESC: u8 = 0x1B;
+pub const FS: u8 = 0x1C;
+pub const ACK: u8 = 0x06;
+pub const NAK: u8 = 0x15;
+pub const STX: u8 = 0x02;
+pub const CAN: u8 = 0x18;
+
+/// Bidirectional byte stream carrying ESC/I commands and image blocks.
+pub trait EsciChannel: Send {
+    fn write(&mut self, data: &[u8]) -> Result<(), ScanError>;
+    fn read(&mut self, buf: &mut [u8]) -> Result<(), ScanError>;
+}
+
+/// Capabilities reported by `FS I` (extended identity) or `ESC I` (classic identity).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EsciIdentity {
+    pub optical_dpi: u32,
+    pub max_x_px: u32,
+    pub max_y_px: u32,
+    pub bed_width_mm: f64,
+    pub bed_height_mm: f64,
+    pub extended_commands: bool,
+    pub model_name: String,
+}
+
+impl EsciIdentity {
+    pub fn default_v600() -> Self {
+        Self {
+            optical_dpi: 6400,
+            max_x_px: 54400,
+            max_y_px: 74880,
+            bed_width_mm: 215.9,
+            bed_height_mm: 297.18,
+            extended_commands: true,
+            model_name: "EPSON Perfection V600".to_string(),
+        }
+    }
+}
+
+pub struct EsciSession<C: EsciChannel> {
+    channel: C,
+}
+
+impl<C: EsciChannel> EsciSession<C> {
+    pub fn new(channel: C) -> Self {
+        Self { channel }
+    }
+
+    pub fn into_inner(self) -> C {
+        self.channel
+    }
+
+    pub fn channel_mut(&mut self) -> &mut C {
+        &mut self.channel
+    }
+
+    /// Read exact number of bytes into `buf` (handles short reads).
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), ScanError> {
+        let mut offset = 0;
+        while offset < buf.len() {
+            self.channel.read(&mut buf[offset..])?;
+            // EsciChannel::read fills the provided slice or returns an error.
+            offset = buf.len();
+        }
+        Ok(())
+    }
+
+    fn expect_ack(&mut self, cmd_name: &str) -> Result<u8, ScanError> {
+        let mut b = [0u8; 1];
+        self.read_exact(&mut b)?;
+        if b[0] == ACK {
+            Ok(ACK)
+        } else if b[0] == NAK {
+            Err(ScanError::Protocol(format!("{cmd_name}: device returned NAK (0x15)")))
+        } else {
+            Err(ScanError::Protocol(format!(
+                "{cmd_name}: expected ACK (0x06), got 0x{:02X}",
+                b[0]
+            )))
+        }
+    }
+
+    /// Reset the scanner (`ESC @`).
+    pub fn reset(&mut self) -> Result<(), ScanError> {
+        self.channel.write(&[ESC, b'@'])?;
+        self.expect_ack("ESC @")?;
+        Ok(())
+    }
+
+    /// Query extended identity via `FS I`, falling back to classic `ESC I` if unsupported.
+    pub fn identify(&mut self) -> Result<EsciIdentity, ScanError> {
+        self.channel.write(&[FS, b'I'])?;
+        let mut header = [0u8; 1];
+        self.read_exact(&mut header)?;
+        if header[0] == STX {
+            // Extended FS I reply: 14-byte header (we already read STX) + payload.
+            // Format: [STX, status, err, size_le(4), count_le(4), pad(3)]?
+            // Standard Epson FS I uses 14-byte status header followed by 80-byte identity block.
+            let mut rest_hdr = [0u8; 13];
+            self.read_exact(&mut rest_hdr)?;
+            let status = rest_hdr[0];
+            if status & 0x40 != 0 {
+                return Err(ScanError::Protocol("FS I reported fatal error bit".into()));
+            }
+            let data_len = u32::from_le_bytes([rest_hdr[2], rest_hdr[3], rest_hdr[4], rest_hdr[5]]) as usize;
+            let payload_len = if data_len > 0 && data_len <= 1024 { data_len } else { 80 };
+            let mut payload = vec![0u8; payload_len];
+            self.read_exact(&mut payload)?;
+            return parse_fs_i_payload(&payload);
+        }
+
+        if header[0] == NAK {
+            return self.identify_classic();
+        }
+
+        Err(ScanError::Protocol(format!(
+            "FS I: unexpected response byte 0x{:02X}",
+            header[0]
+        )))
+    }
+
+    fn identify_classic(&mut self) -> Result<EsciIdentity, ScanError> {
+        self.channel.write(&[ESC, b'I'])?;
+        let mut hdr = [0u8; 4];
+        self.read_exact(&mut hdr)?;
+        if hdr[0] != STX {
+            return Err(ScanError::Protocol(format!(
+                "ESC I: expected STX (0x02), got 0x{:02X}",
+                hdr[0]
+            )));
+        }
+        let payload_len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
+        if payload_len < 10 || payload_len > 1024 {
+            return Err(ScanError::Protocol(format!(
+                "ESC I: invalid payload length {payload_len}"
+            )));
+        }
+        let mut payload = vec![0u8; payload_len];
+        self.read_exact(&mut payload)?;
+
+        // Classic ESC I: [cmd_level(2), res_pairs..., 0x41 ('A'), max_x_le(2), max_y_le(2)]
+        let mut optical_dpi = 300u32;
+        let mut max_x = 2550u32;
+        let mut max_y = 3510u32;
+        if let Some(pos) = payload.iter().position(|&b| b == b'A') {
+            if pos + 5 <= payload.len() {
+                max_x = u16::from_le_bytes([payload[pos + 1], payload[pos + 2]]) as u32;
+                max_y = u16::from_le_bytes([payload[pos + 3], payload[pos + 4]]) as u32;
+            }
+            if pos >= 4 {
+                let mut i = 2;
+                while i + 2 <= pos && payload[i] == b'R' {
+                    let r = u16::from_le_bytes([payload[i + 1], payload[i + 2]]) as u32;
+                    if r > optical_dpi {
+                        optical_dpi = r;
+                    }
+                    i += 3;
+                }
+            }
+        }
+        let bed_width_mm = (max_x as f64 / optical_dpi as f64) * MM_PER_INCH;
+        let bed_height_mm = (max_y as f64 / optical_dpi as f64) * MM_PER_INCH;
+        Ok(EsciIdentity {
+            optical_dpi,
+            max_x_px: max_x,
+            max_y_px: max_y,
+            bed_width_mm,
+            bed_height_mm,
+            extended_commands: false,
+            model_name: "EPSON ESC/I Scanner".to_string(),
+        })
+    }
+
+    /// Perform a reflective flatbed scan using extended `FS W`/`FS G`, falling back to
+    /// classic `ESC R`/`ESC A`/`ESC C`/`ESC D`/`ESC g`/`ESC G` if `FS W` returns NAK.
+    pub fn scan_reflective(
+        &mut self,
+        req: &ScanRequest,
+        id: &EsciIdentity,
+    ) -> Result<ScanImage, ScanError> {
+        let clamped = req.rect_mm.clamp_to_bed(id.bed_width_mm, id.bed_height_mm)?;
+        let dpi = req.dpi.max(50);
+        let px_per_mm = dpi as f64 / MM_PER_INCH;
+        let x_px = (clamped.x_mm * px_per_mm).round() as u32;
+        let y_px = (clamped.y_mm * px_per_mm).round() as u32;
+        let w_px = (clamped.width_mm * px_per_mm).round().max(1.0) as u32;
+        let h_px = (clamped.height_mm * px_per_mm).round().max(1.0) as u32;
+
+        if id.extended_commands {
+            let params = build_fs_w_params(dpi, x_px, y_px, w_px, h_px, req.bit_depth, req.preview);
+            self.channel.write(&[FS, b'W'])?;
+            let mut reply = [0u8; 1];
+            self.read_exact(&mut reply)?;
+            if reply[0] == ACK {
+                self.channel.write(&params)?;
+                let mut ack2 = [0u8; 1];
+                self.read_exact(&mut ack2)?;
+                if ack2[0] == ACK {
+                    return self.read_fs_g_image(w_px, h_px, dpi as f64, (clamped.x_mm, clamped.y_mm), req.bit_depth);
+                }
+                if ack2[0] != NAK {
+                    return Err(ScanError::Protocol(format!(
+                        "FS W params: unexpected reply 0x{:02X}",
+                        ack2[0]
+                    )));
+                }
+            } else if reply[0] != NAK {
+                return Err(ScanError::Protocol(format!(
+                    "FS W: unexpected reply 0x{:02X}",
+                    reply[0]
+                )));
+            }
+            // NAK -> fall through to classic ESC/I.
+        }
+
+        self.scan_classic(dpi, x_px, y_px, w_px, h_px, (clamped.x_mm, clamped.y_mm), req.bit_depth, req.preview)
+    }
+
+    fn read_fs_g_image(
+        &mut self,
+        w_px: u32,
+        h_px: u32,
+        dpi: f64,
+        origin_mm: (f64, f64),
+        bit_depth: BitDepth,
+    ) -> Result<ScanImage, ScanError> {
+        let bytes_per_sample = match bit_depth {
+            BitDepth::Bits8 => 1usize,
+            BitDepth::Bits16 => 2usize,
+        };
+        let row_bytes = w_px as usize * 3 * bytes_per_sample;
+        let expected_bytes = row_bytes * h_px as usize;
+        let mut raw = Vec::with_capacity(expected_bytes);
+
+        self.channel.write(&[FS, b'G'])?;
+        loop {
+            let mut hdr = [0u8; 14];
+            self.read_exact(&mut hdr)?;
+            if hdr[0] != STX {
+                return Err(ScanError::Protocol(format!(
+                    "FS G: expected STX (0x02), got 0x{:02X}",
+                    hdr[0]
+                )));
+            }
+            let status = hdr[1];
+            let err_byte = hdr[2];
+            if err_byte != 0 {
+                return Err(ScanError::Protocol(format!(
+                    "FS G: device error byte 0x{err_byte:02X}"
+                )));
+            }
+            let block_size = u32::from_le_bytes([hdr[3], hdr[4], hdr[5], hdr[6]]) as usize;
+            let block_count = u32::from_le_bytes([hdr[7], hdr[8], hdr[9], hdr[10]]) as usize;
+            let total_block = block_size.saturating_mul(block_count);
+            if total_block > 64 * 1024 * 1024 {
+                return Err(ScanError::Protocol(format!(
+                    "FS G: unreasonable block byte count {total_block}"
+                )));
+            }
+            if total_block > 0 {
+                let mut chunk = vec![0u8; total_block];
+                self.read_exact(&mut chunk)?;
+                raw.extend_from_slice(&chunk);
+            }
+            if status & 0x80 != 0 {
+                // End of scan data.
+                break;
+            }
+            self.channel.write(&[ACK])?;
+        }
+
+        assemble_scan_image(w_px, h_px, dpi, origin_mm, bit_depth, &raw)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_classic(
+        &mut self,
+        dpi: u32,
+        x_px: u32,
+        y_px: u32,
+        w_px: u32,
+        h_px: u32,
+        origin_mm: (f64, f64),
+        bit_depth: BitDepth,
+        preview: bool,
+    ) -> Result<ScanImage, ScanError> {
+        let dpi16 = dpi.min(u16::MAX as u32) as u16;
+        // ESC R: set main/sub resolution.
+        self.channel.write(&[ESC, b'R'])?;
+        self.expect_ack("ESC R")?;
+        let mut r_params = [0u8; 4];
+        r_params[0..2].copy_from_slice(&dpi16.to_le_bytes());
+        r_params[2..4].copy_from_slice(&dpi16.to_le_bytes());
+        self.channel.write(&r_params)?;
+        self.expect_ack("ESC R params")?;
+
+        // ESC A: set scan area (x, y, w, h as u16 LE).
+        self.channel.write(&[ESC, b'A'])?;
+        self.expect_ack("ESC A")?;
+        let mut a_params = [0u8; 8];
+        a_params[0..2].copy_from_slice(&(x_px.min(u16::MAX as u32) as u16).to_le_bytes());
+        a_params[2..4].copy_from_slice(&(y_px.min(u16::MAX as u32) as u16).to_le_bytes());
+        a_params[4..6].copy_from_slice(&(w_px.min(u16::MAX as u32) as u16).to_le_bytes());
+        a_params[6..8].copy_from_slice(&(h_px.min(u16::MAX as u32) as u16).to_le_bytes());
+        self.channel.write(&a_params)?;
+        self.expect_ack("ESC A params")?;
+
+        // ESC C: color mode (0x13 = RGB line sequence).
+        self.channel.write(&[ESC, b'C'])?;
+        self.expect_ack("ESC C")?;
+        self.channel.write(&[0x13])?;
+        self.expect_ack("ESC C params")?;
+
+        // ESC D: data bit depth.
+        self.channel.write(&[ESC, b'D'])?;
+        self.expect_ack("ESC D")?;
+        self.channel.write(&[bit_depth.bits()])?;
+        self.expect_ack("ESC D params")?;
+
+        // ESC g: scan mode (0x01 draft for preview, 0x00 normal).
+        self.channel.write(&[ESC, b'g'])?;
+        self.expect_ack("ESC g")?;
+        self.channel.write(&[if preview { 0x01 } else { 0x00 }])?;
+        self.expect_ack("ESC g params")?;
+
+        // ESC G: start scan and read 6-byte headers until EOF.
+        let mut raw = Vec::with_capacity(
+            w_px as usize * h_px as usize * 3 * usize::from(bit_depth == BitDepth::Bits16)
+                + w_px as usize * h_px as usize * 3,
+        );
+        self.channel.write(&[ESC, b'G'])?;
+        loop {
+            let mut hdr = [0u8; 6];
+            self.read_exact(&mut hdr)?;
+            if hdr[0] != STX {
+                return Err(ScanError::Protocol(format!(
+                    "ESC G: expected STX (0x02), got 0x{:02X}",
+                    hdr[0]
+                )));
+            }
+            let status = hdr[1];
+            let block_bytes = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
+            let lines = u16::from_le_bytes([hdr[4], hdr[5]]) as usize;
+            let total = block_bytes.saturating_mul(lines.max(1));
+            if total > 0 {
+                let mut chunk = vec![0u8; total];
+                self.read_exact(&mut chunk)?;
+                raw.extend_from_slice(&chunk);
+            }
+            if status & 0x80 != 0 {
+                break;
+            }
+            self.channel.write(&[ACK])?;
+        }
+
+        assemble_scan_image(w_px, h_px, dpi as f64, origin_mm, bit_depth, &raw)
+    }
+
+    /// Best-effort cancel command (`CAN`).
+    pub fn cancel(&mut self) -> Result<(), ScanError> {
+        self.channel.write(&[CAN])?;
+        let mut b = [0u8; 1];
+        let _ = self.channel.read(&mut b);
+        Ok(())
+    }
+}
+
+/// Build the 64-byte Epson `FS W` extended parameter block.
+pub fn build_fs_w_params(
+    dpi: u32,
+    x_px: u32,
+    y_px: u32,
+    w_px: u32,
+    h_px: u32,
+    bit_depth: BitDepth,
+    preview: bool,
+) -> [u8; 64] {
+    let mut p = [0u8; 64];
+    p[0..4].copy_from_slice(&dpi.to_le_bytes()); // resolution X
+    p[4..8].copy_from_slice(&dpi.to_le_bytes()); // resolution Y
+    p[8..12].copy_from_slice(&x_px.to_le_bytes()); // offset X
+    p[12..16].copy_from_slice(&y_px.to_le_bytes()); // offset Y
+    p[16..20].copy_from_slice(&w_px.to_le_bytes()); // width px
+    p[20..24].copy_from_slice(&h_px.to_le_bytes()); // height px
+    p[24] = 0x13; // color mode: line-sequence RGB (R..G..B..)
+    p[25] = bit_depth.bits(); // 8 or 16
+    p[26] = 0x00; // reflective flatbed option
+    p[27] = 0x00; // film type (none)
+    p[28] = 0x00; // mirror off
+    p[29] = 0x00; // auto area segmentation off
+    p[30] = 0x00; // threshold
+    p[31] = 0x00; // halftone off
+    p[32] = 0x00; // brightness
+    p[33] = 0x00; // sharpness
+    p[34] = 0x00; // gamma (linear/default)
+    p[35] = 0x00; // auto exposure off
+    p[36] = 0x00; // line count (0 = driver chosen)
+    p[37] = if preview { 0x01 } else { 0x00 }; // draft/preview vs normal
+    p
+}
+
+/// Parse an 80-byte Epson `FS I` extended identity payload.
+pub fn parse_fs_i_payload(payload: &[u8]) -> Result<EsciIdentity, ScanError> {
+    if payload.len() < 16 {
+        return Err(ScanError::Protocol(format!(
+            "FS I payload too short: {} bytes",
+            payload.len()
+        )));
+    }
+    let optical_dpi = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]).max(50);
+    let max_x_px = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    let max_y_px = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+
+    let bed_width_mm = if max_x_px > 0 {
+        (max_x_px as f64 / optical_dpi as f64) * MM_PER_INCH
+    } else {
+        215.9
+    };
+    let bed_height_mm = if max_y_px > 0 {
+        (max_y_px as f64 / optical_dpi as f64) * MM_PER_INCH
+    } else {
+        297.18
+    };
+
+    // Optional ASCII model name starting at offset 46 in standard Epson FS I blocks.
+    let model_name = if payload.len() >= 62 {
+        let slice = &payload[46..62];
+        let trimmed = String::from_utf8_lossy(slice)
+            .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+            .to_string();
+        if trimmed.is_empty() {
+            "EPSON Flatbed Scanner".to_string()
+        } else {
+            trimmed
+        }
+    } else {
+        "EPSON Flatbed Scanner".to_string()
+    };
+
+    Ok(EsciIdentity {
+        optical_dpi,
+        max_x_px,
+        max_y_px,
+        bed_width_mm,
+        bed_height_mm,
+        extended_commands: true,
+        model_name,
+    })
+}
+
+/// Convert line-sequential RGB bytes (`[R row][G row][B row]`) into interleaved `ScanImage`.
+fn assemble_scan_image(
+    w_px: u32,
+    h_px: u32,
+    dpi: f64,
+    origin_mm: (f64, f64),
+    bit_depth: BitDepth,
+    raw: &[u8],
+) -> Result<ScanImage, ScanError> {
+    match bit_depth {
+        BitDepth::Bits8 => {
+            let expected = w_px as usize * h_px as usize * 3;
+            if raw.len() < expected {
+                return Err(ScanError::Protocol(format!(
+                    "short RGB8 image stream: got {} bytes, expected {expected}",
+                    raw.len()
+                )));
+            }
+            let w = w_px as usize;
+            let row_stride = w * 3;
+            let mut out = vec![0u8; expected];
+            for y in 0..h_px as usize {
+                let src_row = y * row_stride;
+                let dst_row = y * row_stride;
+                for x in 0..w {
+                    out[dst_row + x * 3] = raw[src_row + x];
+                    out[dst_row + x * 3 + 1] = raw[src_row + w + x];
+                    out[dst_row + x * 3 + 2] = raw[src_row + 2 * w + x];
+                }
+            }
+            Ok(ScanImage::new_rgb8(w_px, h_px, dpi, origin_mm, out))
+        }
+        BitDepth::Bits16 => {
+            let expected_bytes = w_px as usize * h_px as usize * 3 * 2;
+            if raw.len() < expected_bytes {
+                return Err(ScanError::Protocol(format!(
+                    "short RGB16 image stream: got {} bytes, expected {expected_bytes}",
+                    raw.len()
+                )));
+            }
+            let w = w_px as usize;
+            let plane_bytes = w * 2;
+            let row_bytes = plane_bytes * 3;
+            let mut out = vec![0u16; w * h_px as usize * 3];
+            for y in 0..h_px as usize {
+                let src_row = y * row_bytes;
+                let dst_row = y * w * 3;
+                for x in 0..w {
+                    let r_off = src_row + x * 2;
+                    let g_off = src_row + plane_bytes + x * 2;
+                    let b_off = src_row + 2 * plane_bytes + x * 2;
+                    out[dst_row + x * 3] = u16::from_le_bytes([raw[r_off], raw[r_off + 1]]);
+                    out[dst_row + x * 3 + 1] = u16::from_le_bytes([raw[g_off], raw[g_off + 1]]);
+                    out[dst_row + x * 3 + 2] = u16::from_le_bytes([raw[b_off], raw[b_off + 1]]);
+                }
+            }
+            Ok(ScanImage::new_rgb16(w_px, h_px, dpi, origin_mm, out))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image_buf::ImagePixels;
+    use std::collections::VecDeque;
+
+    struct MockChannel {
+        written: Vec<Vec<u8>>,
+        to_read: VecDeque<u8>,
+    }
+
+    impl MockChannel {
+        fn new() -> Self {
+            Self {
+                written: Vec::new(),
+                to_read: VecDeque::new(),
+            }
+        }
+        fn push_slice(&mut self, bytes: &[u8]) {
+            self.to_read.extend(bytes);
+        }
+    }
+
+    impl EsciChannel for MockChannel {
+        fn write(&mut self, data: &[u8]) -> Result<(), ScanError> {
+            self.written.push(data.to_vec());
+            Ok(())
+        }
+        fn read(&mut self, buf: &mut [u8]) -> Result<(), ScanError> {
+            for slot in buf.iter_mut() {
+                *slot = self
+                    .to_read
+                    .pop_front()
+                    .ok_or_else(|| ScanError::Protocol("mock EOF".into()))?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_reset_and_fs_i_identify() {
+        let mut ch = MockChannel::new();
+        ch.push_slice(&[ACK]);
+
+        let mut hdr = [0u8; 14];
+        hdr[0] = STX;
+        hdr[1] = 0x00;
+        hdr[3..7].copy_from_slice(&80u32.to_le_bytes());
+        let mut payload = [0u8; 80];
+        payload[0..4].copy_from_slice(&6400u32.to_le_bytes());
+        payload[4..8].copy_from_slice(&54400u32.to_le_bytes());
+        payload[8..12].copy_from_slice(&74880u32.to_le_bytes());
+        payload[46..53].copy_from_slice(b"GT-X820");
+        ch.push_slice(&hdr);
+        ch.push_slice(&payload);
+
+        let mut session = EsciSession::new(ch);
+        session.reset().unwrap();
+        let id = session.identify().unwrap();
+        assert_eq!(id.optical_dpi, 6400);
+        assert_eq!(id.max_x_px, 54400);
+        assert_eq!(id.model_name, "GT-X820");
+        assert!((id.bed_width_mm - 215.9).abs() < 0.01);
+        assert!(id.extended_commands);
+    }
+
+    #[test]
+    fn test_fs_w_fs_g_multiblock_rgb8() {
+        let mut ch = MockChannel::new();
+        ch.push_slice(&[ACK, ACK]); // FS W + params
+
+        // 2x2 image at 50 dpi => 2 px = 1.016 mm
+        let w = 2usize;
+        let row0 = vec![10u8, 20, 30, 40, 50, 60]; // R=[10,20], G=[30,40], B=[50,60]
+        let row1 = vec![70u8, 80, 90, 100, 110, 120];
+
+        let mut hdr0 = [0u8; 14];
+        hdr0[0] = STX;
+        hdr0[1] = 0x00; // more blocks
+        hdr0[3..7].copy_from_slice(&((w * 3) as u32).to_le_bytes());
+        hdr0[7..11].copy_from_slice(&1u32.to_le_bytes());
+        ch.push_slice(&hdr0);
+        ch.push_slice(&row0);
+
+        let mut hdr1 = [0u8; 14];
+        hdr1[0] = STX;
+        hdr1[1] = 0x80; // EOF
+        hdr1[3..7].copy_from_slice(&((w * 3) as u32).to_le_bytes());
+        hdr1[7..11].copy_from_slice(&1u32.to_le_bytes());
+        ch.push_slice(&hdr1);
+        ch.push_slice(&row1);
+
+        let id = EsciIdentity::default_v600();
+        let req = ScanRequest {
+            rect_mm: crate::scanner::ScanRectMm {
+                x_mm: 0.0,
+                y_mm: 0.0,
+                width_mm: 2.0 / (50.0 / MM_PER_INCH),
+                height_mm: 2.0 / (50.0 / MM_PER_INCH),
+            },
+            dpi: 50,
+            bit_depth: BitDepth::Bits8,
+            preview: false,
+        };
+        let mut session = EsciSession::new(ch);
+        let img = session.scan_reflective(&req, &id).unwrap();
+        assert_eq!(img.width, 2);
+        assert_eq!(img.height, 2);
+        match img.pixels {
+            ImagePixels::Rgb8(data) => {
+                assert_eq!(data, vec![10, 30, 50, 20, 40, 60, 70, 90, 110, 80, 100, 120]);
+            }
+            _ => panic!("expected Rgb8"),
+        }
+        // Verify ACK sent between blocks.
+        assert!(session.into_inner().written.iter().any(|w| w == &[ACK]));
+    }
+
+    #[test]
+    fn test_fs_w_fs_g_rgb16() {
+        let mut ch = MockChannel::new();
+        ch.push_slice(&[ACK, ACK]);
+
+        // 1x1 RGB16 pixel
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&1000u16.to_le_bytes());
+        raw.extend_from_slice(&20000u16.to_le_bytes());
+        raw.extend_from_slice(&65000u16.to_le_bytes());
+
+        let mut hdr = [0u8; 14];
+        hdr[0] = STX;
+        hdr[1] = 0x80;
+        hdr[3..7].copy_from_slice(&6u32.to_le_bytes());
+        hdr[7..11].copy_from_slice(&1u32.to_le_bytes());
+        ch.push_slice(&hdr);
+        ch.push_slice(&raw);
+
+        let id = EsciIdentity::default_v600();
+        let req = ScanRequest {
+            rect_mm: crate::scanner::ScanRectMm {
+                x_mm: 0.0,
+                y_mm: 0.0,
+                width_mm: 1.0 / (50.0 / MM_PER_INCH),
+                height_mm: 1.0 / (50.0 / MM_PER_INCH),
+            },
+            dpi: 50,
+            bit_depth: BitDepth::Bits16,
+            preview: false,
+        };
+        let mut session = EsciSession::new(ch);
+        let img = session.scan_reflective(&req, &id).unwrap();
+        match img.pixels {
+            ImagePixels::Rgb16(data) => assert_eq!(data, vec![1000, 20000, 65000]),
+            _ => panic!("expected Rgb16"),
+        }
+    }
+
+    #[test]
+    fn test_fs_w_nak_falls_back_to_classic() {
+        let mut ch = MockChannel::new();
+        ch.push_slice(&[NAK]); // FS W rejected
+        // Classic: ESC R, params, ESC A, params, ESC C, params, ESC D, params, ESC g, params
+        ch.push_slice(&[ACK; 10]);
+        // ESC G: 1x1 RGB8
+        let mut hdr = [0u8; 6];
+        hdr[0] = STX;
+        hdr[1] = 0x80;
+        hdr[2..4].copy_from_slice(&3u16.to_le_bytes());
+        hdr[4..6].copy_from_slice(&1u16.to_le_bytes());
+        ch.push_slice(&hdr);
+        ch.push_slice(&[12, 34, 56]);
+
+        let id = EsciIdentity::default_v600();
+        let req = ScanRequest {
+            rect_mm: crate::scanner::ScanRectMm {
+                x_mm: 0.0,
+                y_mm: 0.0,
+                width_mm: 1.0 / (50.0 / MM_PER_INCH),
+                height_mm: 1.0 / (50.0 / MM_PER_INCH),
+            },
+            dpi: 50,
+            bit_depth: BitDepth::Bits8,
+            preview: true,
+        };
+        let mut session = EsciSession::new(ch);
+        let img = session.scan_reflective(&req, &id).unwrap();
+        match img.pixels {
+            ImagePixels::Rgb8(data) => assert_eq!(data, vec![12, 34, 56]),
+            _ => panic!("expected Rgb8"),
+        }
+    }
+}

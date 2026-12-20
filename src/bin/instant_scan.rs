@@ -1,0 +1,280 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use instant_scan_core::{
+    apply_color_adjustments, detect_frames, open_scanner, plan_fine_scans, rectify_frame,
+    save_scan_image, BackgroundMode, BitDepth, ColorAdjustments, DetectOptions, ExportFormat,
+    ExportOptions, FlatbedScanner, RectifyOptions, ScanRequest,
+};
+
+struct CliArgs {
+    scanner: String,
+    input: Option<PathBuf>,
+    input_dpi: f64,
+    prescan_dpi: u32,
+    fine_dpi: u32,
+    bit_depth: BitDepth,
+    format: ExportFormat,
+    out_dir: PathBuf,
+    prefix: String,
+    background: BackgroundMode,
+    merge_strips: bool,
+    contrast: f32,
+    saturation: f32,
+}
+
+fn parse_args() -> Result<CliArgs, String> {
+    let mut args = CliArgs {
+        scanner: "virtual:dark-mixed".to_string(),
+        input: None,
+        input_dpi: 300.0,
+        prescan_dpi: 100,
+        fine_dpi: 300,
+        bit_depth: BitDepth::Bits8,
+        format: ExportFormat::Tiff,
+        out_dir: PathBuf::from("./instant-scans"),
+        prefix: "instant".to_string(),
+        background: BackgroundMode::Auto,
+        merge_strips: true,
+        contrast: 0.0,
+        saturation: 0.0,
+    };
+
+    let mut it = std::env::args().skip(1);
+    while let Some(flag) = it.next() {
+        let mut need_val = || {
+            it.next()
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match flag.as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                std::process::exit(0);
+            }
+            "--scanner" => args.scanner = need_val()?,
+            "--input" => args.input = Some(PathBuf::from(need_val()?)),
+            "--input-dpi" => {
+                args.input_dpi = need_val()?
+                    .parse::<f64>()
+                    .map_err(|_| "invalid --input-dpi".to_string())?;
+            }
+            "--prescan-dpi" => {
+                args.prescan_dpi = need_val()?
+                    .parse::<u32>()
+                    .map_err(|_| "invalid --prescan-dpi".to_string())?;
+            }
+            "--fine-dpi" => {
+                args.fine_dpi = need_val()?
+                    .parse::<u32>()
+                    .map_err(|_| "invalid --fine-dpi".to_string())?;
+            }
+            "--bit-depth" => {
+                let b = need_val()?
+                    .parse::<u8>()
+                    .map_err(|_| "invalid --bit-depth".to_string())?;
+                args.bit_depth = BitDepth::from_bits(b).map_err(|e| e.to_string())?;
+            }
+            "--format" => {
+                args.format = ExportFormat::from_name(&need_val()?).map_err(|e| e.to_string())?;
+            }
+            "--out" => args.out_dir = PathBuf::from(need_val()?),
+            "--prefix" => args.prefix = need_val()?,
+            "--background" => {
+                args.background = match need_val()?.to_ascii_lowercase().as_str() {
+                    "auto" => BackgroundMode::Auto,
+                    "dark" | "dark_backing" => BackgroundMode::DarkBacking,
+                    "white" | "white_lid" => BackgroundMode::WhiteLid,
+                    other => return Err(format!("unknown --background: {other}")),
+                };
+            }
+            "--no-merge-strips" => args.merge_strips = false,
+            "--contrast" => {
+                args.contrast = need_val()?
+                    .parse::<f32>()
+                    .map_err(|_| "invalid --contrast (expected -100..100)".to_string())?
+                    .clamp(-100.0, 100.0);
+            }
+            "--saturation" => {
+                args.saturation = need_val()?
+                    .parse::<f32>()
+                    .map_err(|_| "invalid --saturation (expected -100..100)".to_string())?
+                    .clamp(-100.0, 100.0);
+            }
+            other => return Err(format!("unknown flag: {other}")),
+        }
+    }
+    Ok(args)
+}
+
+fn print_usage() {
+    println!(
+        "\
+instant-scan — direct flatbed Polaroid / Instax instant print scanner CLI
+
+USAGE:
+    instant-scan [OPTIONS]
+
+OPTIONS:
+    --scanner <ID>          virtual:dark-mixed | virtual:white-lid | epson:ES00A1
+    --input <FILE>          Use a scanned flatbed PNG/JPEG file as virtual bed
+    --input-dpi <DPI>       DPI of --input image (default: 300)
+    --prescan-dpi <DPI>     Prescan DPI for frame detection (default: 100)
+    --fine-dpi <DPI>        Fine scan DPI (default: 300)
+    --bit-depth <8|16>      Output bit depth (default: 8)
+    --format <png|tiff|jpeg> Export format (default: tiff)
+    --out <DIR>             Output directory (default: ./instant-scans)
+    --prefix <PREFIX>       Filename prefix (default: instant)
+    --background <MODE>     auto | dark | white (default: auto)
+    --contrast <VAL>        Global output contrast, -100..100 (default: 0)
+    --saturation <VAL>      Global output saturation, -100..100 (default: 0)
+    --no-merge-strips       Scan each frame separately instead of merging Y-overlapping strips"
+    );
+}
+
+fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let mut scanner: Box<dyn FlatbedScanner> = if let Some(path) = &args.input {
+        Box::new(
+            instant_scan_core::scanner::virtual_bed::VirtualFlatbedScanner::from_image_file(
+                path,
+                args.input_dpi,
+            )?,
+        )
+    } else {
+        open_scanner(&args.scanner)?
+    };
+
+    let caps = scanner.capabilities();
+    println!(
+        "Scanner: {} ({:.1} x {:.1} mm)",
+        caps.name, caps.bed_width_mm, caps.bed_height_mm
+    );
+
+    println!("Prescanning at {} DPI...", args.prescan_dpi);
+    let prescan = scanner.prescan(args.prescan_dpi)?;
+    let det = detect_frames(
+        &prescan,
+        &DetectOptions {
+            background_mode: args.background,
+            ..Default::default()
+        },
+    );
+    println!(
+        "Detected background: {:?} (RGB {:.0},{:.0},{:.0}) — {} frame(s)",
+        det.background,
+        det.background_rgb[0],
+        det.background_rgb[1],
+        det.background_rgb[2],
+        det.frames.len()
+    );
+    println!(
+        "{:<10} {:<15} {:>14} {:>14} {:>9} {:>7} {:>6}",
+        "ID", "Format", "Center (mm)", "Size (mm)", "Rot (deg)", "Conf", "Chin"
+    );
+    for f in &det.frames {
+        println!(
+            "{:<10} {:<15} {:>6.1},{:>6.1} {:>6.1}x{:>6.1} {:>9.2} {:>7.2} {:>6.2}",
+            f.id,
+            f.format.id(),
+            f.center_x_mm,
+            f.center_y_mm,
+            f.width_mm,
+            f.height_mm,
+            f.rotation_deg,
+            f.confidence,
+            f.chin_confidence
+        );
+    }
+
+    if det.frames.is_empty() {
+        println!("No instant frames detected.");
+        return Ok(());
+    }
+
+    let strips = plan_fine_scans(
+        &det.frames,
+        caps.bed_width_mm,
+        caps.bed_height_mm,
+        3.0,
+        args.merge_strips,
+    );
+    println!(
+        "Fine scanning {} frame(s) across {} strip pass(es) at {} DPI ({}-bit)...",
+        det.frames.len(),
+        strips.len(),
+        args.fine_dpi,
+        args.bit_depth.bits()
+    );
+
+    let export_opts = ExportOptions {
+        output_dir: args.out_dir,
+        prefix: args.prefix,
+        format: args.format,
+    };
+    let rectify_opts = RectifyOptions::default();
+    let adjustments = ColorAdjustments {
+        contrast: args.contrast,
+        saturation: args.saturation,
+    }
+    .clamped();
+    if !adjustments.is_identity() {
+        println!(
+            "Applying global color adjustments: contrast={:+.1}, saturation={:+.1}",
+            adjustments.contrast, adjustments.saturation
+        );
+    }
+
+    let mut saved_count = 0u32;
+    for (s_idx, strip) in strips.iter().enumerate() {
+        println!(
+            "  Strip {}/{}: ({:.1}, {:.1}) {:.1}x{:.1} mm -> {} frame(s)",
+            s_idx + 1,
+            strips.len(),
+            strip.rect_mm.x_mm,
+            strip.rect_mm.y_mm,
+            strip.rect_mm.width_mm,
+            strip.rect_mm.height_mm,
+            strip.frame_indices.len()
+        );
+        let region = scanner.scan_region(&ScanRequest {
+            rect_mm: strip.rect_mm,
+            dpi: args.fine_dpi,
+            bit_depth: args.bit_depth,
+            preview: false,
+        })?;
+        for &fi in &strip.frame_indices {
+            let frame = &det.frames[fi];
+            let mut rectified = rectify_frame(&region, frame, &rectify_opts)?;
+            apply_color_adjustments(&mut rectified, adjustments);
+            let out_path = save_scan_image(&rectified, frame.format, &export_opts, saved_count + 1)?;
+            saved_count += 1;
+            println!(
+                "    Saved {} -> {} ({}x{} px, {:.0} DPI)",
+                frame.id,
+                out_path.display(),
+                rectified.width,
+                rectified.height,
+                rectified.dpi
+            );
+        }
+    }
+
+    scanner.close()?;
+    println!("Done. Saved {saved_count} file(s).");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {e}");
+            print_usage();
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(e) = run(args) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}

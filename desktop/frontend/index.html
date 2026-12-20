@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Instant Scan — Polaroid &amp; Instax Flatbed Scanner</title>
+  <link rel="stylesheet" href="styles/app.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="toolbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <div class="brand-text">
+          <h1>Instant Scan</h1>
+          <span id="status-line" class="status-line">Ready</span>
+        </div>
+      </div>
+
+      <div class="toolbar-group">
+        <label class="field">
+          <span>Scanner</span>
+          <select id="scanner-select" aria-label="Scanner"></select>
+        </label>
+        <button id="btn-open-file" class="btn btn-secondary" type="button">Open Bed File…</button>
+      </div>
+
+      <div class="toolbar-group">
+        <label class="field field-compact">
+          <span>Prescan</span>
+          <select id="prescan-dpi" aria-label="Prescan DPI">
+            <option value="75">75 DPI</option>
+            <option value="100" selected>100 DPI</option>
+            <option value="150">150 DPI</option>
+          </select>
+        </label>
+        <label class="field field-compact">
+          <span>Backing</span>
+          <select id="bg-mode" aria-label="Backing mode">
+            <option value="auto" selected>Auto</option>
+            <option value="dark">Dark Card</option>
+            <option value="white">White Lid</option>
+          </select>
+        </label>
+        <button id="btn-prescan" class="btn btn-primary" type="button">Prescan</button>
+      </div>
+
+      <div class="toolbar-group">
+        <label class="field field-compact">
+          <span>Fine DPI</span>
+          <select id="fine-dpi" aria-label="Fine scan DPI">
+            <option value="150">150</option>
+            <option value="300" selected>300</option>
+            <option value="600">600</option>
+            <option value="1200">1200</option>
+          </select>
+        </label>
+        <label class="field field-compact">
+          <span>Depth</span>
+          <select id="bit-depth" aria-label="Bit depth">
+            <option value="8" selected>8-bit</option>
+            <option value="16">16-bit</option>
+          </select>
+        </label>
+        <label class="field field-compact">
+          <span>Format</span>
+          <select id="export-format" aria-label="Export format">
+            <option value="tiff" selected>TIFF</option>
+            <option value="png">PNG</option>
+            <option value="jpeg">JPEG</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="toolbar-group toolbar-right">
+        <button id="btn-choose-dir" class="btn btn-secondary" type="button" title="Choose output folder">
+          <span id="output-dir-label">~/Pictures/InstantScans</span>
+        </button>
+        <button id="btn-scan-save" class="btn btn-accent" type="button" disabled>Fine Scan &amp; Save</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="bed-pane" aria-label="Flatbed Prescan">
+        <div class="pane-bar">
+          <div class="pane-bar-left">
+            <span class="pane-title">Flatbed Prescan</span>
+            <span id="bed-meta" class="meta-pill">No prescan yet</span>
+          </div>
+          <div class="pane-actions">
+            <button id="btn-redetect" class="btn btn-small btn-secondary" type="button" disabled>Re-detect</button>
+            <button id="btn-add-frame" class="btn btn-small btn-secondary" type="button" disabled>Add Frame</button>
+            <button id="btn-delete-frame" class="btn btn-small btn-danger" type="button" disabled>Delete</button>
+          </div>
+        </div>
+
+        <div id="bed-viewport" class="bed-viewport">
+          <div id="empty-state" class="empty-state">
+            <h2>Load a flatbed or press Prescan</h2>
+            <p>Select a virtual flatbed preset, open a real flatbed scan file, or connect your Epson V600 over USB.</p>
+          </div>
+          <div id="bed-stage" class="bed-stage" hidden>
+            <img id="prescan-img" alt="Flatbed prescan" draggable="false" />
+            <svg id="overlay-svg" class="overlay-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+          </div>
+        </div>
+      </section>
+
+      <aside class="inspector" aria-label="Frame Inspector">
+        <div class="pane-bar">
+          <span class="pane-title">Global Output</span>
+          <button id="btn-reset-color" class="btn btn-small btn-secondary" type="button">Reset</button>
+        </div>
+
+        <section class="global-output-panel" aria-label="Global color adjustments">
+          <p class="panel-hint">Applied to all exported prints</p>
+          <div class="control-stack">
+            <div class="slider-header">
+              <label for="inp-contrast">Contrast</label>
+              <span id="contrast-value" class="slider-value">0</span>
+            </div>
+            <input id="inp-contrast" type="range" min="-100" max="100" step="1" value="0" />
+          </div>
+          <div class="control-stack">
+            <div class="slider-header">
+              <label for="inp-saturation">Saturation</label>
+              <span id="saturation-value" class="slider-value">0</span>
+            </div>
+            <input id="inp-saturation" type="range" min="-100" max="100" step="1" value="0" />
+          </div>
+        </section>
+
+        <div class="pane-bar">
+          <span class="pane-title">Frame Inspector</span>
+          <span id="frame-count" class="meta-pill">0 frames</span>
+        </div>
+
+        <div id="frame-list" class="frame-list"></div>
+
+        <div id="inspector-body" class="inspector-body" hidden>
+          <div class="preview-card">
+            <img id="upright-preview" alt="Upright rectified preview" />
+            <div class="preview-caption">
+              <span id="preview-badge">Full Instant Frame</span>
+              <span id="chin-badge" class="badge-muted"></span>
+            </div>
+          </div>
+
+          <div class="control-row">
+            <label class="toggle-row">
+              <input id="inp-enabled" type="checkbox" checked />
+              <span>Include in fine scan</span>
+            </label>
+          </div>
+
+          <label class="control-stack">
+            <span>Label</span>
+            <input id="inp-label" type="text" />
+          </label>
+
+          <label class="control-stack">
+            <span>Instant Format</span>
+            <select id="inp-format">
+              <option value="polaroid_600">Polaroid 600 / SX-70 / i-Type (88.9 × 108 mm)</option>
+              <option value="polaroid_go">Polaroid Go (53.9 × 66.6 mm)</option>
+              <option value="instax_mini">Instax Mini (54 × 86 mm)</option>
+              <option value="instax_square">Instax Square (72 × 86 mm)</option>
+              <option value="instax_wide">Instax Wide (108 × 86 mm)</option>
+              <option value="custom">Custom</option>
+            </select>
+          </label>
+
+          <div class="control-stack">
+            <span>Quick Upright Rotate</span>
+            <div class="btn-row">
+              <button id="btn-rot-ccw" class="btn btn-small btn-secondary" type="button">⟲ 90°</button>
+              <button id="btn-rot-cw" class="btn btn-small btn-secondary" type="button">⟳ 90°</button>
+              <button id="btn-rot-180" class="btn btn-small btn-secondary" type="button">180°</button>
+            </div>
+          </div>
+
+          <div class="control-stack">
+            <div class="slider-header">
+              <span>Rotation Angle</span>
+              <span id="rot-value">0.0°</span>
+            </div>
+            <input id="inp-rot" type="range" min="-180" max="180" step="0.1" value="0" />
+          </div>
+
+          <div class="grid-3">
+            <label class="control-stack">
+              <span>W (mm)</span>
+              <input id="inp-w" type="number" step="0.5" min="15" max="220" />
+            </label>
+            <label class="control-stack">
+              <span>H (mm)</span>
+              <input id="inp-h" type="number" step="0.5" min="15" max="300" />
+            </label>
+            <label class="control-stack">
+              <span>Trim (mm)</span>
+              <input id="inp-trim" type="number" step="0.2" min="-5" max="20" value="0" />
+            </label>
+          </div>
+
+          <div class="control-row">
+            <label class="toggle-row">
+              <input id="inp-merge-strips" type="checkbox" checked />
+              <span>Merge overlapping Y strips</span>
+            </label>
+          </div>
+
+          <label class="control-stack">
+            <span>Filename Prefix</span>
+            <input id="inp-prefix" type="text" value="instant" />
+          </label>
+        </div>
+
+        <div id="inspector-empty" class="inspector-empty">
+          Select a detected frame on the flatbed to adjust upright orientation, format, and trim.
+        </div>
+      </aside>
+    </main>
+
+    <footer class="gallery-bar" aria-label="Saved Scans">
+      <div class="gallery-header">
+        <span class="pane-title">Saved Scans</span>
+        <span id="gallery-summary" class="meta-pill">No exports yet</span>
+      </div>
+      <div id="saved-gallery" class="saved-gallery"></div>
+    </footer>
+  </div>
+
+  <script src="js/app.js"></script>
+</body>
+</html>

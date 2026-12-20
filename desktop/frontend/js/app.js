@@ -1,0 +1,634 @@
+(() => {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke) {
+    document.getElementById("status-line").textContent = "Tauri bridge unavailable";
+    return;
+  }
+
+  const FORMAT_DIMS = {
+    polaroid_600: { w: 88.9, h: 107.95, short: "Polaroid 600" },
+    polaroid_go: { w: 53.9, h: 66.6, short: "Polaroid Go" },
+    instax_mini: { w: 54.0, h: 86.0, short: "Instax Mini" },
+    instax_square: { w: 72.0, h: 86.0, short: "Instax Square" },
+    instax_wide: { w: 108.0, h: 86.0, short: "Instax Wide" },
+    custom: { w: 80.0, h: 100.0, short: "Custom" },
+  };
+
+  const state = {
+    scanners: [],
+    caps: null,
+    prescan: null,
+    frames: [],
+    selectedId: null,
+    outputDir: "",
+    drag: null,
+    previewTimer: null,
+    adjustments: {
+      contrast: 0,
+      saturation: 0,
+    },
+  };
+
+  const el = {
+    status: document.getElementById("status-line"),
+    scannerSelect: document.getElementById("scanner-select"),
+    btnOpenFile: document.getElementById("btn-open-file"),
+    prescanDpi: document.getElementById("prescan-dpi"),
+    bgMode: document.getElementById("bg-mode"),
+    btnPrescan: document.getElementById("btn-prescan"),
+    fineDpi: document.getElementById("fine-dpi"),
+    bitDepth: document.getElementById("bit-depth"),
+    exportFormat: document.getElementById("export-format"),
+    btnChooseDir: document.getElementById("btn-choose-dir"),
+    outputDirLabel: document.getElementById("output-dir-label"),
+    btnScanSave: document.getElementById("btn-scan-save"),
+    bedMeta: document.getElementById("bed-meta"),
+    btnRedetect: document.getElementById("btn-redetect"),
+    btnAddFrame: document.getElementById("btn-add-frame"),
+    btnDeleteFrame: document.getElementById("btn-delete-frame"),
+    emptyState: document.getElementById("empty-state"),
+    bedStage: document.getElementById("bed-stage"),
+    prescanImg: document.getElementById("prescan-img"),
+    overlaySvg: document.getElementById("overlay-svg"),
+    frameCount: document.getElementById("frame-count"),
+    frameList: document.getElementById("frame-list"),
+    inspectorBody: document.getElementById("inspector-body"),
+    inspectorEmpty: document.getElementById("inspector-empty"),
+    uprightPreview: document.getElementById("upright-preview"),
+    chinBadge: document.getElementById("chin-badge"),
+    inpEnabled: document.getElementById("inp-enabled"),
+    inpLabel: document.getElementById("inp-label"),
+    inpFormat: document.getElementById("inp-format"),
+    btnRotCcw: document.getElementById("btn-rot-ccw"),
+    btnRotCw: document.getElementById("btn-rot-cw"),
+    btnRot180: document.getElementById("btn-rot-180"),
+    inpRot: document.getElementById("inp-rot"),
+    rotValue: document.getElementById("rot-value"),
+    inpW: document.getElementById("inp-w"),
+    inpH: document.getElementById("inp-h"),
+    inpTrim: document.getElementById("inp-trim"),
+    inpMergeStrips: document.getElementById("inp-merge-strips"),
+    inpPrefix: document.getElementById("inp-prefix"),
+    inpContrast: document.getElementById("inp-contrast"),
+    contrastValue: document.getElementById("contrast-value"),
+    inpSaturation: document.getElementById("inp-saturation"),
+    saturationValue: document.getElementById("saturation-value"),
+    btnResetColor: document.getElementById("btn-reset-color"),
+    gallerySummary: document.getElementById("gallery-summary"),
+    savedGallery: document.getElementById("saved-gallery"),
+  };
+
+  function formatSigned(val) {
+    const n = Math.round(Number(val) || 0);
+    return n > 0 ? `+${n}` : `${n}`;
+  }
+
+  function syncColorControls() {
+    el.inpContrast.value = String(state.adjustments.contrast);
+    el.contrastValue.textContent = formatSigned(state.adjustments.contrast);
+    el.inpSaturation.value = String(state.adjustments.saturation);
+    el.saturationValue.textContent = formatSigned(state.adjustments.saturation);
+  }
+
+  function setStatus(msg) {
+    el.status.textContent = msg;
+  }
+
+  function normAngle(deg) {
+    let a = deg;
+    while (a <= -180) a += 360;
+    while (a > 180) a -= 360;
+    return Math.round(a * 10) / 10;
+  }
+
+  function selectedFrame() {
+    return state.frames.find((f) => f.id === state.selectedId) || null;
+  }
+
+  function localToBed(frame, lx, ly) {
+    const rad = (frame.rotation_deg * Math.PI) / 180;
+    const s = Math.sin(rad);
+    const c = Math.cos(rad);
+    return [
+      frame.center_x_mm + lx * c - ly * s,
+      frame.center_y_mm + lx * s + ly * c,
+    ];
+  }
+
+  function frameCorners(frame) {
+    const hw = frame.width_mm / 2;
+    const hh = frame.height_mm / 2;
+    return [
+      localToBed(frame, -hw, -hh),
+      localToBed(frame, hw, -hh),
+      localToBed(frame, hw, hh),
+      localToBed(frame, -hw, hh),
+    ];
+  }
+
+  function svgEl(tag, attrs = {}) {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      node.setAttribute(k, String(v));
+    }
+    return node;
+  }
+
+  function renderOverlay() {
+    const svg = el.overlaySvg;
+    svg.innerHTML = "";
+    if (!state.prescan) return;
+
+    const bw = state.prescan.bed_width_mm;
+    const bh = state.prescan.bed_height_mm;
+    svg.setAttribute("viewBox", `0 0 ${bw} ${bh}`);
+
+    for (const frame of state.frames) {
+      const isSel = frame.id === state.selectedId;
+      const g = svgEl("g", {
+        class: `frame-group${isSel ? " selected" : ""}${frame.enabled ? "" : " disabled"}`,
+        "data-frame-id": frame.id,
+      });
+
+      const corners = frameCorners(frame);
+      const ptsStr = corners.map(([x, y]) => `${x.toFixed(2)},${y.toFixed(2)}`).join(" ");
+      const poly = svgEl("polygon", { class: "frame-poly", points: ptsStr });
+      poly.addEventListener("pointerdown", (e) => startDrag(e, frame.id, "move"));
+      g.appendChild(poly);
+
+      // Thick bottom-chin indicator line along BL -> BR edge.
+      const chin = svgEl("line", {
+        class: "chin-line",
+        x1: corners[3][0].toFixed(2),
+        y1: corners[3][1].toFixed(2),
+        x2: corners[2][0].toFixed(2),
+        y2: corners[2][1].toFixed(2),
+      });
+      g.appendChild(chin);
+
+      // Upright arrow near center pointing toward frame local -Y (top).
+      const aBase = localToBed(frame, 0, 5);
+      const aTip = localToBed(frame, 0, -9);
+      const aLeft = localToBed(frame, -3.5, -4);
+      const aRight = localToBed(frame, 3.5, -4);
+      g.appendChild(svgEl("path", {
+        class: "up-arrow",
+        d: `M${aBase[0].toFixed(2)},${aBase[1].toFixed(2)} L${aTip[0].toFixed(2)},${aTip[1].toFixed(2)} M${aLeft[0].toFixed(2)},${aLeft[1].toFixed(2)} L${aTip[0].toFixed(2)},${aTip[1].toFixed(2)} L${aRight[0].toFixed(2)},${aRight[1].toFixed(2)}`,
+      }));
+
+      // Top-edge badge.
+      const topMid = localToBed(frame, 0, -frame.height_mm / 2 - 4);
+      const labelText = FORMAT_DIMS[frame.format]?.short || "Custom";
+      const badgeW = Math.max(24, labelText.length * 2.15 + 6);
+      g.appendChild(svgEl("rect", {
+        class: "frame-label-bg",
+        x: (topMid[0] - badgeW / 2).toFixed(2),
+        y: (topMid[1] - 3.2).toFixed(2),
+        width: badgeW.toFixed(2),
+        height: "5.4",
+      }));
+      const txt = svgEl("text", {
+        class: "frame-label-text",
+        x: topMid[0].toFixed(2),
+        y: (topMid[1] + 0.5).toFixed(2),
+        "text-anchor": "middle",
+      });
+      txt.textContent = labelText;
+      g.appendChild(txt);
+
+      if (isSel) {
+        const stemStart = localToBed(frame, 0, -frame.height_mm / 2);
+        const handlePos = localToBed(frame, 0, -frame.height_mm / 2 - 11);
+        g.appendChild(svgEl("line", {
+          class: "rot-stem",
+          x1: stemStart[0].toFixed(2),
+          y1: stemStart[1].toFixed(2),
+          x2: handlePos[0].toFixed(2),
+          y2: handlePos[1].toFixed(2),
+        }));
+        const rotHandle = svgEl("circle", {
+          class: "rot-handle",
+          cx: handlePos[0].toFixed(2),
+          cy: handlePos[1].toFixed(2),
+          r: "2.8",
+        });
+        rotHandle.addEventListener("pointerdown", (e) => startDrag(e, frame.id, "rotate"));
+        g.appendChild(rotHandle);
+
+        corners.forEach(([cx, cy], cIdx) => {
+          const ch = svgEl("circle", {
+            class: "corner-handle",
+            cx: cx.toFixed(2),
+            cy: cy.toFixed(2),
+            r: "2.1",
+          });
+          ch.addEventListener("pointerdown", (e) => startDrag(e, frame.id, "resize", cIdx));
+          g.appendChild(ch);
+        });
+      }
+
+      svg.appendChild(g);
+    }
+  }
+
+  function clientToBedMm(clientX, clientY) {
+    const rect = el.overlaySvg.getBoundingClientRect();
+    const bw = state.prescan.bed_width_mm;
+    const bh = state.prescan.bed_height_mm;
+    return [
+      ((clientX - rect.left) / rect.width) * bw,
+      ((clientY - rect.top) / rect.height) * bh,
+    ];
+  }
+
+  function startDrag(e, frameId, mode, cornerIdx = 0) {
+    e.stopPropagation();
+    e.preventDefault();
+    state.selectedId = frameId;
+    const frame = selectedFrame();
+    if (!frame) return;
+    const [bx, by] = clientToBedMm(e.clientX, e.clientY);
+    state.drag = {
+      frameId,
+      mode,
+      cornerIdx,
+      startX: bx,
+      startY: by,
+      origCx: frame.center_x_mm,
+      origCy: frame.center_y_mm,
+      origW: frame.width_mm,
+      origH: frame.height_mm,
+      origRot: frame.rotation_deg,
+      startAngle: Math.atan2(by - frame.center_y_mm, bx - frame.center_x_mm),
+    };
+    el.overlaySvg.setPointerCapture(e.pointerId);
+    renderUI();
+  }
+
+  el.overlaySvg.addEventListener("pointermove", (e) => {
+    if (!state.drag || !state.prescan) return;
+    const frame = state.frames.find((f) => f.id === state.drag.frameId);
+    if (!frame) return;
+    const [bx, by] = clientToBedMm(e.clientX, e.clientY);
+
+    if (state.drag.mode === "move") {
+      frame.center_x_mm = Math.max(0, Math.min(state.prescan.bed_width_mm, state.drag.origCx + (bx - state.drag.startX)));
+      frame.center_y_mm = Math.max(0, Math.min(state.prescan.bed_height_mm, state.drag.origCy + (by - state.drag.startY)));
+    } else if (state.drag.mode === "rotate") {
+      const curAngle = Math.atan2(by - frame.center_y_mm, bx - frame.center_x_mm);
+      const deltaDeg = ((curAngle - state.drag.startAngle) * 180) / Math.PI;
+      frame.rotation_deg = normAngle(state.drag.origRot + deltaDeg);
+    } else if (state.drag.mode === "resize") {
+      const dx = bx - frame.center_x_mm;
+      const dy = by - frame.center_y_mm;
+      const rad = (frame.rotation_deg * Math.PI) / 180;
+      const lx = dx * Math.cos(rad) + dy * Math.sin(rad);
+      const ly = -dx * Math.sin(rad) + dy * Math.cos(rad);
+      frame.width_mm = Math.max(20, Math.min(220, Math.abs(lx) * 2));
+      frame.height_mm = Math.max(20, Math.min(300, Math.abs(ly) * 2));
+      frame.format = "custom";
+    }
+
+    renderOverlay();
+    syncInspectorFields(frame);
+    schedulePreview(frame);
+  });
+
+  function endDrag() {
+    if (state.drag) {
+      state.drag = null;
+      const f = selectedFrame();
+      if (f) schedulePreview(f, 0);
+    }
+  }
+  el.overlaySvg.addEventListener("pointerup", endDrag);
+  el.overlaySvg.addEventListener("pointercancel", endDrag);
+
+  function renderFrameList() {
+    el.frameList.innerHTML = "";
+    el.frameCount.textContent = `${state.frames.length} frame${state.frames.length === 1 ? "" : "s"}`;
+    for (const f of state.frames) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = `frame-chip${f.id === state.selectedId ? " active" : ""}`;
+      chip.textContent = f.enabled ? f.label : `${f.label} (off)`;
+      chip.addEventListener("click", () => {
+        state.selectedId = f.id;
+        renderUI();
+      });
+      el.frameList.appendChild(chip);
+    }
+  }
+
+  function syncInspectorFields(f) {
+    el.inpEnabled.checked = f.enabled;
+    el.inpLabel.value = f.label;
+    el.inpFormat.value = f.format;
+    el.inpRot.value = f.rotation_deg.toFixed(1);
+    el.rotValue.textContent = `${f.rotation_deg.toFixed(1)}°`;
+    el.inpW.value = f.width_mm.toFixed(1);
+    el.inpH.value = f.height_mm.toFixed(1);
+    el.inpTrim.value = f.trim_mm.toFixed(1);
+    el.chinBadge.textContent = f.chin_confidence > 0.3 ? `chin ${Math.round(f.chin_confidence * 100)}%` : "";
+  }
+
+  function schedulePreview(frame, delayMs = 90) {
+    clearTimeout(state.previewTimer);
+    if (!frame || !state.prescan) return;
+    state.previewTimer = setTimeout(async () => {
+      try {
+        const url = await invoke("preview_frame", {
+          frame,
+          adjustments: state.adjustments,
+        });
+        if (state.selectedId === frame.id) {
+          el.uprightPreview.src = url;
+        }
+      } catch (err) {
+        console.warn("preview_frame failed:", err);
+      }
+    }, delayMs);
+  }
+
+  function renderUI() {
+    const hasPrescan = Boolean(state.prescan);
+    el.btnRedetect.disabled = !hasPrescan;
+    el.btnAddFrame.disabled = !hasPrescan;
+    const f = selectedFrame();
+    el.btnDeleteFrame.disabled = !f;
+    el.btnScanSave.disabled = !state.frames.some((x) => x.enabled);
+
+    renderOverlay();
+    renderFrameList();
+
+    if (f) {
+      el.inspectorEmpty.hidden = true;
+      el.inspectorBody.hidden = false;
+      syncInspectorFields(f);
+      schedulePreview(f, 0);
+    } else {
+      el.inspectorEmpty.hidden = false;
+      el.inspectorBody.hidden = true;
+      el.uprightPreview.removeAttribute("src");
+    }
+  }
+
+  function updateOutputDirLabel(path) {
+    state.outputDir = path;
+    const parts = path.split(/[/\\]/).filter(Boolean);
+    el.outputDirLabel.textContent = parts.length >= 2 ? `…/${parts.slice(-2).join("/")}` : path;
+    el.btnChooseDir.title = path;
+  }
+
+  async function init() {
+    try {
+      const [scanners, defaultDir] = await Promise.all([
+        invoke("list_scanners"),
+        invoke("get_default_output_dir"),
+      ]);
+      state.scanners = scanners;
+      updateOutputDirLabel(defaultDir);
+
+      el.scannerSelect.innerHTML = "";
+      for (const s of scanners) {
+        const opt = document.createElement("option");
+        opt.value = s.id;
+        opt.textContent = s.available ? s.name : `${s.name} (offline)`;
+        el.scannerSelect.appendChild(opt);
+      }
+
+      const firstReady = scanners.find((s) => s.available);
+      if (firstReady) {
+        el.scannerSelect.value = firstReady.id;
+        state.caps = await invoke("connect_scanner", { id: firstReady.id });
+        setStatus(`Connected: ${state.caps.name}`);
+      }
+    } catch (err) {
+      setStatus(`Init error: ${err}`);
+    }
+  }
+
+  el.scannerSelect.addEventListener("change", async () => {
+    const id = el.scannerSelect.value;
+    setStatus(`Connecting to ${id}…`);
+    try {
+      state.caps = await invoke("connect_scanner", { id });
+      state.prescan = null;
+      state.frames = [];
+      state.selectedId = null;
+      el.bedStage.hidden = true;
+      el.emptyState.hidden = false;
+      el.bedMeta.textContent = "No prescan yet";
+      setStatus(`Connected: ${state.caps.name}`);
+      renderUI();
+    } catch (err) {
+      setStatus(`Connect failed: ${err}`);
+    }
+  });
+
+  el.btnOpenFile.addEventListener("click", async () => {
+    try {
+      const caps = await invoke("load_virtual_bed_file", { dpi: 300 });
+      if (!caps) return;
+      state.caps = caps;
+      setStatus(`Loaded file flatbed: ${caps.name}`);
+      await runPrescan();
+    } catch (err) {
+      setStatus(`Open file failed: ${err}`);
+    }
+  });
+
+  async function runPrescan() {
+    el.btnPrescan.disabled = true;
+    setStatus("Prescanning and detecting frames…");
+    try {
+      const resp = await invoke("run_prescan", {
+        dpi: Number(el.prescanDpi.value),
+        backgroundMode: el.bgMode.value,
+      });
+      state.prescan = resp;
+      state.frames = resp.frames;
+      state.selectedId = resp.frames[0]?.id || null;
+
+      el.prescanImg.src = resp.image_data_url;
+      el.emptyState.hidden = true;
+      el.bedStage.hidden = false;
+      const bgLabel = resp.detected_background === "dark_backing" ? "dark backing" : "white lid";
+      el.bedMeta.textContent = `${resp.bed_width_mm.toFixed(0)} × ${resp.bed_height_mm.toFixed(0)} mm · ${resp.dpi.toFixed(0)} DPI · ${bgLabel}`;
+      setStatus(`Detected ${resp.frames.length} instant frame(s)`);
+      renderUI();
+    } catch (err) {
+      setStatus(`Prescan failed: ${err}`);
+    } finally {
+      el.btnPrescan.disabled = false;
+    }
+  }
+
+  el.btnPrescan.addEventListener("click", runPrescan);
+
+  el.btnRedetect.addEventListener("click", async () => {
+    try {
+      const frames = await invoke("redetect_frames", { backgroundMode: el.bgMode.value });
+      state.frames = frames;
+      state.selectedId = frames[0]?.id || null;
+      setStatus(`Re-detected ${frames.length} frame(s)`);
+      renderUI();
+    } catch (err) {
+      setStatus(`Re-detect failed: ${err}`);
+    }
+  });
+
+  el.btnAddFrame.addEventListener("click", () => {
+    if (!state.prescan) return;
+    const n = state.frames.length + 1;
+    const frame = {
+      id: `frame_manual_${Date.now()}`,
+      label: `Polaroid 600 #${n}`,
+      format: "polaroid_600",
+      center_x_mm: state.prescan.bed_width_mm / 2,
+      center_y_mm: state.prescan.bed_height_mm / 2,
+      width_mm: 88.9,
+      height_mm: 107.95,
+      rotation_deg: 0,
+      trim_mm: 0,
+      enabled: true,
+      confidence: 1.0,
+      chin_confidence: 1.0,
+    };
+    state.frames.push(frame);
+    state.selectedId = frame.id;
+    renderUI();
+  });
+
+  el.btnDeleteFrame.addEventListener("click", () => {
+    if (!state.selectedId) return;
+    state.frames = state.frames.filter((f) => f.id !== state.selectedId);
+    state.selectedId = state.frames[0]?.id || null;
+    renderUI();
+  });
+
+  el.inpEnabled.addEventListener("change", () => {
+    const f = selectedFrame();
+    if (!f) return;
+    f.enabled = el.inpEnabled.checked;
+    renderUI();
+  });
+
+  el.inpLabel.addEventListener("input", () => {
+    const f = selectedFrame();
+    if (!f) return;
+    f.label = el.inpLabel.value;
+    renderFrameList();
+  });
+
+  el.inpFormat.addEventListener("change", () => {
+    const f = selectedFrame();
+    if (!f) return;
+    f.format = el.inpFormat.value;
+    const spec = FORMAT_DIMS[f.format];
+    if (spec && f.format !== "custom") {
+      f.width_mm = spec.w;
+      f.height_mm = spec.h;
+    }
+    renderUI();
+  });
+
+  function rotateSelected(delta) {
+    const f = selectedFrame();
+    if (!f) return;
+    f.rotation_deg = normAngle(f.rotation_deg + delta);
+    renderUI();
+  }
+  el.btnRotCcw.addEventListener("click", () => rotateSelected(-90));
+  el.btnRotCw.addEventListener("click", () => rotateSelected(90));
+  el.btnRot180.addEventListener("click", () => rotateSelected(180));
+
+  el.inpRot.addEventListener("input", () => {
+    const f = selectedFrame();
+    if (!f) return;
+    f.rotation_deg = Number(el.inpRot.value);
+    el.rotValue.textContent = `${f.rotation_deg.toFixed(1)}°`;
+    renderOverlay();
+    schedulePreview(f);
+  });
+
+  for (const [input, key] of [
+    [el.inpW, "width_mm"],
+    [el.inpH, "height_mm"],
+    [el.inpTrim, "trim_mm"],
+  ]) {
+    input.addEventListener("input", () => {
+      const f = selectedFrame();
+      if (!f) return;
+      const v = Number(input.value);
+      if (Number.isFinite(v)) {
+        f[key] = v;
+        renderOverlay();
+        schedulePreview(f);
+      }
+    });
+  }
+
+  el.btnChooseDir.addEventListener("click", async () => {
+    const chosen = await invoke("pick_output_dir");
+    if (chosen) updateOutputDirLabel(chosen);
+  });
+
+  el.inpContrast.addEventListener("input", () => {
+    state.adjustments.contrast = Number(el.inpContrast.value);
+    el.contrastValue.textContent = formatSigned(state.adjustments.contrast);
+    schedulePreview(selectedFrame());
+  });
+
+  el.inpSaturation.addEventListener("input", () => {
+    state.adjustments.saturation = Number(el.inpSaturation.value);
+    el.saturationValue.textContent = formatSigned(state.adjustments.saturation);
+    schedulePreview(selectedFrame());
+  });
+
+  el.btnResetColor.addEventListener("click", () => {
+    state.adjustments.contrast = 0;
+    state.adjustments.saturation = 0;
+    syncColorControls();
+    schedulePreview(selectedFrame(), 0);
+  });
+
+  el.btnScanSave.addEventListener("click", async () => {
+    el.btnScanSave.disabled = true;
+    setStatus("Fine scanning, rectifying, and saving…");
+    try {
+      const res = await invoke("fine_scan_and_save", {
+        frames: state.frames,
+        fineDpi: Number(el.fineDpi.value),
+        bitDepth: Number(el.bitDepth.value),
+        format: el.exportFormat.value,
+        outputDir: state.outputDir,
+        prefix: el.inpPrefix.value.trim() || "instant",
+        mergeStrips: el.inpMergeStrips.checked,
+        adjustments: state.adjustments,
+      });
+      setStatus(`Saved ${res.saved.length} scan(s) from ${res.strips_scanned} pass(es)`);
+      el.gallerySummary.textContent = `${res.saved.length} saved · ${res.strips_scanned} strip pass(es)`;
+      el.savedGallery.innerHTML = "";
+      for (const item of res.saved) {
+        const card = document.createElement("div");
+        card.className = "saved-card";
+        card.innerHTML = `
+          <img src="${item.thumb_data_url}" alt="${item.label}" />
+          <div class="saved-meta">
+            <strong>${item.label}</strong>
+            <span>${item.width} × ${item.height} px · ${Math.round(item.dpi)} DPI</span>
+            <span title="${item.path}">${item.path.split(/[/\\]/).pop()}</span>
+          </div>
+        `;
+        el.savedGallery.appendChild(card);
+      }
+    } catch (err) {
+      setStatus(`Fine scan failed: ${err}`);
+    } finally {
+      el.btnScanSave.disabled = !state.frames.some((x) => x.enabled);
+    }
+  });
+
+  init();
+})();

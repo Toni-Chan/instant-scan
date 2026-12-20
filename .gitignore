@@ -1,0 +1,4 @@
+/target
+desktop/src-tauri/target
+.DS_Store
+*.swp
