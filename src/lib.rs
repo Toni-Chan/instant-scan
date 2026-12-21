@@ -13,8 +13,8 @@ pub mod settings;
 pub use adjust::{apply_color_adjustments, ColorAdjustments};
 pub use icc::{apply_scanner_icc_to_srgb, ScannerIccTransform};
 pub use detect::{
-    detect_frames, normalize_angle_deg, BackgroundMode, DetectOptions, DetectedBackground,
-    DetectedFrame, DetectionResult,
+    detect_frames, normalize_angle_deg, refit_frame_for_format, BackgroundMode, DetectOptions,
+    DetectedBackground, DetectedFrame, DetectionResult,
 };
 pub use error::ScanError;
 pub use export::{
@@ -22,8 +22,8 @@ pub use export::{
     ExportFormat, ExportOptions,
 };
 pub use formats::{
-    match_inner_candidates_mm, match_inner_mm, match_outer_mm, FormatMatch, FormatSpec,
-    InstantFormat, STANDARD_FORMATS,
+    match_inner_candidates_mm, match_inner_mm, match_outer_candidates_mm, match_outer_mm,
+    FormatMatch, FormatSpec, InstantFormat, STANDARD_FORMATS,
 };
 pub use image_buf::{BitDepth, ImagePixels, ScanImage, MM_PER_INCH};
 pub use planner::{

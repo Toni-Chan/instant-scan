@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::formats::{match_inner_candidates_mm, match_outer_mm, FormatSpec, InstantFormat};
+use crate::formats::{
+    match_inner_candidates_mm, match_outer_candidates_mm, FormatSpec, InstantFormat,
+};
 use crate::image_buf::ScanImage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,22 +172,25 @@ pub fn detect_frames(prescan: &ScanImage, opts: &DetectOptions) -> DetectionResu
     // while keeping low-contrast white-on-white frames detectable at the base level.
     let mut thresholds = vec![base_thresh];
     let extra_levels: &[f32] = match background {
-        DetectedBackground::WhiteLid => &[40.0, 58.0, 78.0, 100.0],
+        DetectedBackground::WhiteLid => &[28.0, 40.0, 55.0, 75.0, 98.0],
         DetectedBackground::DarkBacking => &[48.0],
     };
     for &lvl in extra_levels {
-        if lvl > *thresholds.last().unwrap() + 6.0 {
+        if lvl > *thresholds.last().unwrap() + 5.0 {
             thresholds.push(lvl);
         }
     }
 
     let ppm = prescan.px_per_mm();
-    // On dark backing close slightly wider to bridge dark photo interiors touching the border edge.
-    let close_r = ((1.4 * ppm).round() as i32).clamp(1, 8);
+    // Keep WhiteLid close radius tighter so nearby prints don't bridge into one halo blob.
+    let close_r = match background {
+        DetectedBackground::WhiteLid => ((0.9 * ppm).round() as i32).clamp(1, 5),
+        DetectedBackground::DarkBacking => ((1.4 * ppm).round() as i32).clamp(1, 8),
+    };
     let open_r = ((0.8 * ppm).round() as i32).clamp(1, 5);
     let px_area_mm2 = 1.0 / (ppm * ppm);
 
-    let mut candidates = Vec::new();
+    let mut candidates: Vec<(f64, DetectedFrame)> = Vec::new();
     let bed_w_mm = prescan.width_mm();
     let bed_h_mm = prescan.height_mm();
 
@@ -195,7 +200,44 @@ pub fn detect_frames(prescan: &ScanImage, opts: &DetectOptions) -> DetectionResu
         let mask = morph_open(&mask, w, h, open_r);
         let components = connected_components(&mask, w, h);
 
+        let mut work_queue: Vec<Component> = Vec::with_capacity(components.len());
         for comp in components {
+            let area_mm2 = comp.count as f64 * px_area_mm2;
+            if area_mm2 < opts.min_area_mm2 || area_mm2 > 55000.0 {
+                continue;
+            }
+            if comp.boundary_pts.len() < 8 {
+                continue;
+            }
+            let obb_check = {
+                let pts_mm: Vec<(f64, f64)> = comp
+                    .boundary_pts
+                    .iter()
+                    .map(|&(px, py)| prescan.px_to_mm(px as f64 + 0.5, py as f64 + 0.5))
+                    .collect();
+                let hull = convex_hull(&pts_mm);
+                if hull.len() >= 4 {
+                    Some(min_area_rect(&hull))
+                } else {
+                    None
+                }
+            };
+            let fill_ratio = obb_check
+                .as_ref()
+                .map(|o| (area_mm2 / (o.width_mm * o.height_mm).max(1.0)).clamp(0.0, 1.0))
+                .unwrap_or(1.0);
+
+            if area_mm2 > 11500.0 || (area_mm2 > 5000.0 && fill_ratio < 0.72) {
+                let sub = split_bridged_component(&comp, w, h, ppm);
+                if sub.len() >= 2 {
+                    work_queue.extend(sub);
+                    continue;
+                }
+            }
+            work_queue.push(comp);
+        }
+
+        for comp in work_queue {
             let area_mm2 = comp.count as f64 * px_area_mm2;
             if area_mm2 < opts.min_area_mm2 || area_mm2 > 22000.0 {
                 continue;
@@ -219,89 +261,114 @@ pub fn detect_frames(prescan: &ScanImage, opts: &DetectOptions) -> DetectionResu
             let rect_area = obb.width_mm * obb.height_mm;
             let fill_ratio = (area_mm2 / rect_area).clamp(0.0, 1.0);
 
-            // First try matching outer frame dimensions directly.
-            if let Some(m) = match_outer_mm(obb.width_mm, obb.height_mm, opts.size_tolerance) {
+            let mut best_cand: Option<(f64, DetectedFrame)> = None;
+
+            // Evaluate ALL matching outer format candidates jointly using outer paper edges,
+            // border/chin uniformity, and inner developed photo window edges.
+            let outer_matches =
+                match_outer_candidates_mm(obb.width_mm, obb.height_mm, opts.size_tolerance);
+            for m in outer_matches {
                 let base_angle = if m.axes_swapped {
                     obb.angle_deg + 90.0
                 } else {
                     obb.angle_deg
                 };
-                let (best_angle, chin_conf) = orient_by_chin(
-                    prescan,
-                    obb.center_x_mm,
-                    obb.center_y_mm,
-                    base_angle,
-                    &m.spec,
-                );
-                let conf = ((1.0 - m.rel_error / (opts.size_tolerance * 1.5))
-                    * (0.85 + 0.15 * fill_ratio))
-                    .clamp(0.30, 1.0) as f32;
-                candidates.push(DetectedFrame {
-                    id: String::new(),
-                    label: String::new(),
-                    format: m.spec.format,
-                    center_x_mm: obb.center_x_mm,
-                    center_y_mm: obb.center_y_mm,
-                    width_mm: m.spec.outer_w_mm,
-                    height_mm: m.spec.outer_h_mm,
-                    rotation_deg: normalize_angle_deg(best_angle),
-                    output_rotation_deg: 0,
-                    trim_mm: 0.0,
-                    enabled: true,
-                    confidence: conf,
-                    chin_confidence: chin_conf,
-                });
-                continue;
+                for delta in [0.0, 180.0] {
+                    let cand_frame = DetectedFrame {
+                        id: String::new(),
+                        label: String::new(),
+                        format: m.spec.format,
+                        center_x_mm: obb.center_x_mm,
+                        center_y_mm: obb.center_y_mm,
+                        width_mm: m.spec.outer_w_mm,
+                        height_mm: m.spec.outer_h_mm,
+                        rotation_deg: normalize_angle_deg(base_angle + delta),
+                        output_rotation_deg: 0,
+                        trim_mm: 0.0,
+                        enabled: true,
+                        confidence: 0.8,
+                        chin_confidence: 0.5,
+                    };
+                    let (mut score, chin_conf) =
+                        score_format_hypothesis(prescan, &cand_frame, &m.spec, bg_rgb, background);
+                    let fit_bonus = (1.0 - m.rel_error / (opts.size_tolerance * 1.5)).clamp(0.0, 1.0) * 28.0;
+                    score += fit_bonus + fill_ratio * 10.0;
+
+                    if best_cand.as_ref().map_or(true, |(s, _)| score > *s) {
+                        let mut f = cand_frame;
+                        f.confidence = ((0.55 + score / 200.0).clamp(0.35, 1.0)) as f32;
+                        f.chin_confidence = chin_conf;
+                        best_cand = Some((score, f));
+                    }
+                }
+            }
+
+            if let Some((score, f)) = best_cand.as_ref() {
+                let _ = (score, f);
             }
 
             // On WhiteLid (or fallback), the segmented blob may be the inner glossy photo window
-            // of a white-bordered instant print. Expand to the outer frame by scoring the 4 directions.
+            // of a white-bordered instant print (e.g. a 79x79 Polaroid 600 inner photo looks like
+            // a 72x86 Instax Square outer frame!). Compete the best inner-window expansion against
+            // any outer candidate using the joint outer + chin + inner scorer.
             let inner_matches =
                 match_inner_candidates_mm(obb.width_mm, obb.height_mm, opts.size_tolerance);
             if !inner_matches.is_empty() {
-                if let Some(expanded) = expand_inner_window_to_frame(
+                if let Some((score, expanded)) = expand_inner_window_to_frame(
                     prescan,
                     &obb,
                     &inner_matches,
                     bed_w_mm,
                     bed_h_mm,
+                    bg_rgb,
                     background,
                 ) {
-                    candidates.push(expanded);
-                    continue;
+                    if best_cand.as_ref().map_or(true, |(s, _)| score > *s) {
+                        best_cand = Some((score, expanded));
+                    }
                 }
+            }
+
+            if let Some((score, f)) = best_cand {
+                candidates.push((score, f));
+                continue;
             }
 
             // Fallback: keep large rectangular blobs as Custom only if strongly rectangular.
             if area_mm2 >= 2600.0 && area_mm2 <= 16000.0 && fill_ratio >= 0.72 {
-                candidates.push(DetectedFrame {
-                    id: String::new(),
-                    label: String::new(),
-                    format: InstantFormat::Custom,
-                    center_x_mm: obb.center_x_mm,
-                    center_y_mm: obb.center_y_mm,
-                    width_mm: obb.width_mm,
-                    height_mm: obb.height_mm,
-                    rotation_deg: normalize_angle_deg(obb.angle_deg),
-                    output_rotation_deg: 0,
-                    trim_mm: 0.0,
-                    enabled: true,
-                    confidence: 0.35,
-                    chin_confidence: 0.0,
-                });
+                candidates.push((
+                    -100.0,
+                    DetectedFrame {
+                        id: String::new(),
+                        label: String::new(),
+                        format: InstantFormat::Custom,
+                        center_x_mm: obb.center_x_mm,
+                        center_y_mm: obb.center_y_mm,
+                        width_mm: obb.width_mm,
+                        height_mm: obb.height_mm,
+                        rotation_deg: normalize_angle_deg(obb.angle_deg),
+                        output_rotation_deg: 0,
+                        trim_mm: 0.0,
+                        enabled: true,
+                        confidence: 0.35,
+                        chin_confidence: 0.0,
+                    },
+                ));
             }
         }
     }
 
-    // Deduplicate overlapping detections (keep higher confidence).
-    candidates.sort_by(|a, b| {
-        b.confidence
-            .partial_cmp(&a.confidence)
-            .unwrap_or(std::cmp::Ordering::Equal)
+    // Deduplicate overlapping detections (prefer standard formats, then higher joint score).
+    candidates.sort_by(|(sa, fa), (sb, fb)| {
+        let std_a = fa.format != InstantFormat::Custom;
+        let std_b = fb.format != InstantFormat::Custom;
+        std_b
+            .cmp(&std_a)
+            .then_with(|| sb.partial_cmp(sa).unwrap_or(std::cmp::Ordering::Equal))
     });
     let mut kept: Vec<DetectedFrame> = Vec::new();
-    for cand in candidates {
-        let overlaps = kept.iter().any(|k| aabb_iou(k.aabb_mm(), cand.aabb_mm()) > 0.40);
+    for (_, cand) in candidates {
+        let overlaps = kept.iter().any(|k| aabb_iou(k.aabb_mm(), cand.aabb_mm()) > 0.35);
         if !overlaps {
             kept.push(cand);
         }
@@ -344,8 +411,65 @@ fn short_format_label(fmt: InstantFormat) -> &'static str {
     }
 }
 
+/// Refit an existing frame's pose, orientation, and dimensions when the user manually switches
+/// its instant print format (e.g. from misidentified `Polaroid 600` to `Instax Wide`).
+pub fn refit_frame_for_format(
+    prescan: &ScanImage,
+    frame: &mut DetectedFrame,
+    new_format: InstantFormat,
+) {
+    frame.format = new_format;
+    let Some(spec) = new_format.spec() else {
+        return;
+    };
+    let (bg_rgb, _) = estimate_background(prescan);
+    let bg_luma = 0.2126 * bg_rgb[0] + 0.7152 * bg_rgb[1] + 0.0722 * bg_rgb[2];
+    let background = if bg_luma < 130.0 {
+        DetectedBackground::DarkBacking
+    } else {
+        DetectedBackground::WhiteLid
+    };
+
+    let orig_cx = frame.center_x_mm;
+    let orig_cy = frame.center_y_mm;
+    let orig_rot = frame.rotation_deg;
+    let shift_candidates: &[f64] = &[0.0, (spec.border_bottom_mm - spec.border_top_mm) * 0.5, -(spec.border_bottom_mm - spec.border_top_mm) * 0.5];
+
+    let mut best: Option<(f64, DetectedFrame)> = None;
+    for delta in [0.0, 90.0, 180.0, -90.0] {
+        let angle = normalize_angle_deg(orig_rot + delta);
+        let rad = angle.to_radians();
+        let (sin_a, cos_a) = rad.sin_cos();
+        for &sy in shift_candidates {
+            let mut cand = frame.clone();
+            cand.format = new_format;
+            cand.width_mm = spec.outer_w_mm;
+            cand.height_mm = spec.outer_h_mm;
+            cand.rotation_deg = angle;
+            cand.center_x_mm = orig_cx - sy * sin_a;
+            cand.center_y_mm = orig_cy + sy * cos_a;
+            let (score, chin_conf) =
+                score_format_hypothesis(prescan, &cand, &spec, bg_rgb, background);
+            if best.as_ref().map_or(true, |(s, _)| score > *s) {
+                cand.chin_confidence = chin_conf;
+                best = Some((score, cand));
+            }
+        }
+    }
+
+    if let Some((_, mut winner)) = best {
+        crate::rectify::align_frame_to_inner_window(prescan, &mut winner, 4.5, 4.5);
+        *frame = winner;
+    } else {
+        frame.width_mm = spec.outer_w_mm;
+        frame.height_mm = spec.outer_h_mm;
+        crate::rectify::align_frame_to_inner_window(prescan, frame, 4.5, 4.5);
+    }
+}
+
 /// Choose between `base_angle_deg` and `base_angle_deg + 180.0` so that the thicker bottom chin
 /// sits at `+y` in local coordinates (bottom of upright image).
+#[allow(dead_code)]
 fn orient_by_chin(
     img: &ScanImage,
     cx: f64,
@@ -494,16 +618,180 @@ fn sample_strip_stats(
     }
 }
 
+/// Neighbor-safe joint hypothesis score combining:
+/// 1) Border & chin uniformity (penalizes neighboring dark photo bleed into borders),
+/// 2) Background-aware outer paper edge contrast (rewards `inside ≈ border` AND `outside ≈ bg`),
+/// 3) Inner developed photo window edge transitions (`border -> photo`).
+fn score_format_hypothesis(
+    img: &ScanImage,
+    frame: &DetectedFrame,
+    spec: &FormatSpec,
+    bg_rgb: [f32; 3],
+    background: DetectedBackground,
+) -> (f64, f32) {
+    let hw = frame.width_mm * 0.5;
+    let hh = frame.height_mm * 0.5;
+    let rad = frame.rotation_deg.to_radians();
+    let (sin_a, cos_a) = rad.sin_cos();
+    let to_bed = |lx: f64, ly: f64| -> (f64, f64) {
+        (
+            frame.center_x_mm + lx * cos_a - ly * sin_a,
+            frame.center_y_mm + lx * sin_a + ly * cos_a,
+        )
+    };
+
+    let side_ref = sample_side_border_median(img, &to_bed, hw, hh, spec.border_side_mm);
+    let x_min = -hw + spec.border_side_mm + 2.0;
+    let x_max = hw - spec.border_side_mm - 2.0;
+    let chin_y0 = hh - spec.border_bottom_mm + 2.0;
+    let chin_y1 = hh - spec.border_top_mm - 1.5;
+    let chin_stats = sample_strip_stats(img, &to_bed, x_min, x_max, chin_y0, chin_y1);
+
+    let top_y0 = -hh + spec.border_top_mm + 1.5;
+    let top_y1 = -hh + spec.border_bottom_mm - 2.0;
+    let top_stats = sample_strip_stats(img, &to_bed, x_min, x_max, top_y0, top_y1);
+
+    let chin_dist = rgb_dist(chin_stats.mean, side_ref);
+    let top_dist = rgb_dist(top_stats.mean, side_ref);
+    let top_photo_signal = top_dist.min(55.0);
+    let top_std_signal = top_stats.std.min(35.0);
+    let chin_orient = (top_photo_signal - chin_dist) + 0.55 * (top_std_signal - chin_stats.std);
+    let chin_uniform = (40.0 - chin_dist).clamp(-40.0, 40.0) - chin_stats.std * 0.85;
+    let chin_conf = (chin_orient.abs() / 28.0).clamp(0.0, 1.0) as f32;
+
+    // Background-aware outer edge score: rewards inside ≈ side_ref AND outside ≈ bg_rgb.
+    // On WhiteLid, strongly penalizes expanding into a neighbor print's dark photo.
+    let outer_sides = [
+        ((-hw + 4.0, -hh), (hw - 4.0, -hh), (0.0, -1.0)),
+        ((hw, -hh + 4.0), (hw, hh - 4.0), (1.0, 0.0)),
+        ((hw - 4.0, hh), (-hw + 4.0, hh), (0.0, 1.0)),
+        ((-hw, hh - 4.0), (-hw, -hh + 4.0), (-1.0, 0.0)),
+    ];
+    let mut outer_sum = 0.0f64;
+    let mut outer_n = 0u32;
+    let bg_luma = 0.2126 * bg_rgb[0] + 0.7152 * bg_rgb[1] + 0.0722 * bg_rgb[2];
+    for (s0, s1, n) in outer_sides {
+        for i in 0..14 {
+            let t = i as f64 / 13.0;
+            let lx = s0.0 + t * (s1.0 - s0.0);
+            let ly = s0.1 + t * (s1.1 - s0.1);
+            let (ix, iy) = frame.local_to_bed_mm(lx - n.0 * 1.5, ly - n.1 * 1.5);
+            let (ox, oy) = frame.local_to_bed_mm(lx + n.0 * 1.8, ly + n.1 * 1.8);
+            let (ipx, ipy) = img.mm_to_px(ix, iy);
+            let (opx, opy) = img.mm_to_px(ox, oy);
+            if let (Some(p_in), Some(p_out)) = (
+                img.sample_rgb_f32_bilinear(ipx, ipy),
+                img.sample_rgb_f32_bilinear(opx, opy),
+            ) {
+                let d_in_border = rgb_dist(p_in, side_ref);
+                let d_out_bg = rgb_dist(p_out, bg_rgb);
+                let in_ok = (36.0 - d_in_border).clamp(-36.0, 36.0);
+                let out_ok = (36.0 - d_out_bg).clamp(-40.0, 36.0);
+                let step_bonus = rgb_dist(p_in, p_out).min(45.0);
+                let in_luma = (0.2126 * p_in[0] + 0.7152 * p_in[1] + 0.0722 * p_in[2]) as f64;
+                let out_luma = 0.2126 * p_out[0] + 0.7152 * p_out[1] + 0.0722 * p_out[2];
+                let neighbor_pen = if background == DetectedBackground::WhiteLid
+                    && out_luma < bg_luma - 55.0
+                {
+                    -45.0
+                } else {
+                    0.0
+                };
+                let step_term = if neighbor_pen == 0.0 {
+                    0.35 * step_bonus
+                } else {
+                    0.0
+                };
+                let mut min_edge_luma = f64::INFINITY;
+                for d in [-0.45, 0.0, 0.45, 0.95] {
+                    let (ex, ey) = frame.local_to_bed_mm(lx + n.0 * d, ly + n.1 * d);
+                    let (epx, epy) = img.mm_to_px(ex, ey);
+                    if let Some(pe) = img.sample_rgb_f32_bilinear(epx, epy) {
+                        let el = (0.2126 * pe[0] + 0.7152 * pe[1] + 0.0722 * pe[2]) as f64;
+                        if el < min_edge_luma {
+                            min_edge_luma = el;
+                        }
+                    }
+                }
+                let bevel_dip = if neighbor_pen == 0.0
+                    && background == DetectedBackground::WhiteLid
+                    && min_edge_luma.is_finite()
+                {
+                    let ref_luma = in_luma.min(out_luma as f64);
+                    (ref_luma - min_edge_luma).clamp(0.0, 42.0)
+                } else {
+                    0.0
+                };
+                outer_sum += 0.50 * in_ok + 0.65 * out_ok + step_term + 1.45 * bevel_dip + neighbor_pen;
+                outer_n += 1;
+            }
+        }
+    }
+    let outer_score = if outer_n > 0 {
+        outer_sum / outer_n as f64
+    } else {
+        0.0
+    };
+
+    // Inner developed photo window edge transitions: rewards border side ≈ side_ref AND
+    // photo side differing from side_ref along all 4 inner window edges.
+    let xl = -hw + spec.border_side_mm;
+    let xr = hw - spec.border_side_mm;
+    let yt = -hh + spec.border_top_mm;
+    let yb = hh - spec.border_bottom_mm;
+    let mx = (spec.inner_w_mm * 0.14).clamp(4.0, 8.0);
+    let my = (spec.inner_h_mm * 0.14).clamp(4.0, 8.0);
+    let inner_sides = [
+        ((xl + mx, yt), (xr - mx, yt), (0.0, -1.0)),
+        ((xr, yt + my), (xr, yb - my), (1.0, 0.0)),
+        ((xr - mx, yb), (xl + mx, yb), (0.0, 1.0)),
+        ((xl, yb - my), (xl, yt + my), (-1.0, 0.0)),
+    ];
+    let mut inner_sum = 0.0f64;
+    let mut inner_n = 0u32;
+    for (s0, s1, n) in inner_sides {
+        for i in 0..14 {
+            let t = i as f64 / 13.0;
+            let lx = s0.0 + t * (s1.0 - s0.0);
+            let ly = s0.1 + t * (s1.1 - s0.1);
+            let (px_m, py_m) = frame.local_to_bed_mm(lx - n.0 * 0.9, ly - n.1 * 0.9);
+            let (bx_m, by_m) = frame.local_to_bed_mm(lx + n.0 * 1.0, ly + n.1 * 1.0);
+            let (ppx, ppy) = img.mm_to_px(px_m, py_m);
+            let (bpx, bpy) = img.mm_to_px(bx_m, by_m);
+            if let (Some(p_photo), Some(p_border)) = (
+                img.sample_rgb_f32_bilinear(ppx, ppy),
+                img.sample_rgb_f32_bilinear(bpx, bpy),
+            ) {
+                let d_border = rgb_dist(p_border, side_ref);
+                let d_photo = rgb_dist(p_photo, side_ref).min(90.0);
+                let d_step = rgb_dist(p_photo, p_border).min(90.0);
+                let border_w = 1.0 / (1.0 + (d_border / 32.0).powi(2));
+                inner_sum += (0.55 * d_step + 0.45 * d_photo) * border_w;
+                inner_n += 1;
+            }
+        }
+    }
+    let inner_score = if inner_n > 0 {
+        inner_sum / inner_n as f64
+    } else {
+        0.0
+    };
+
+    let total = 1.3 * outer_score + 1.2 * inner_score + 0.75 * chin_orient + 0.65 * chin_uniform;
+    (total, chin_conf)
+}
+
 /// Expand a detected inner photograph window (common on white flatbed lids with white-bordered
-/// prints) to the full outer instant print frame by scoring the 4 candidate chin directions.
+/// prints) to the full outer instant print frame by scoring the candidate chin directions.
 fn expand_inner_window_to_frame(
     img: &ScanImage,
     obb: &MinAreaRect,
     inner_matches: &[crate::formats::FormatMatch],
     bed_w_mm: f64,
     bed_h_mm: f64,
+    bg_rgb: [f32; 3],
     background: DetectedBackground,
-) -> Option<DetectedFrame> {
+) -> Option<(f64, DetectedFrame)> {
     let mut best: Option<(f64, DetectedFrame)> = None;
 
     for m in inner_matches {
@@ -550,96 +838,25 @@ fn expand_inner_window_to_frame(
             };
 
             let (x0, y0, x1, y1) = frame.aabb_mm();
-            if x0 < -1.5 || y0 < -1.5 || x1 > bed_w_mm + 1.5 || y1 > bed_h_mm + 1.5 {
+            if x0 < -2.0 || y0 < -2.0 || x1 > bed_w_mm + 2.0 || y1 > bed_h_mm + 2.0 {
                 continue;
             }
 
-            // Score how strongly the outer frame edges exhibit a paper-edge bevel/shadow,
-            // and how uniformly the chin region matches the top/side paper margins.
-            let edge_score = outer_edge_contrast_score(img, &frame);
-            let chin_uniformity = chin_border_consistency_score(img, &frame, &spec);
-            let inner_fit_bonus = (1.0 - (m.rel_error / 0.12)).clamp(0.0, 1.0) * 18.0;
-            let bg_weight = match background {
-                DetectedBackground::WhiteLid => 2.0,
-                DetectedBackground::DarkBacking => 1.0,
-            };
-            let total = bg_weight * edge_score + 0.8 * chin_uniformity + inner_fit_bonus;
+            let (joint, chin_conf) =
+                score_format_hypothesis(img, &frame, &spec, bg_rgb, background);
+            let inner_fit_bonus = (1.0 - (m.rel_error / 0.12)).clamp(0.0, 1.0) * 24.0;
+            let total = joint + inner_fit_bonus;
 
             if best.as_ref().map_or(true, |(s, _)| total > *s) {
                 let mut f = frame;
-                f.confidence = ((0.65 + (total / 120.0)).clamp(0.40, 0.90)) as f32;
-                f.chin_confidence = ((chin_uniformity + edge_score) / 40.0).clamp(0.2, 1.0) as f32;
+                f.confidence = ((0.55 + total / 200.0).clamp(0.40, 0.96)) as f32;
+                f.chin_confidence = chin_conf.max(0.25);
                 best = Some((total, f));
             }
         }
     }
 
-    best.map(|(_, f)| f)
-}
-
-fn outer_edge_contrast_score(img: &ScanImage, frame: &DetectedFrame) -> f64 {
-    let hw = frame.width_mm * 0.5;
-    let hh = frame.height_mm * 0.5;
-    let mut sum = 0.0f64;
-    let mut count = 0u32;
-    let step_mm = 0.9;
-
-    // Sample across all 4 outer edges: compare pixel 0.4 mm inside edge vs 1.4 mm outside edge.
-    let sides = [
-        // (start_local, end_local, outward_normal)
-        ((-hw + 4.0, -hh), (hw - 4.0, -hh), (0.0, -1.0)),
-        ((hw, -hh + 4.0), (hw, hh - 4.0), (1.0, 0.0)),
-        ((hw - 4.0, hh), (-hw + 4.0, hh), (0.0, 1.0)),
-        ((-hw, hh - 4.0), (-hw, -hh + 4.0), (-1.0, 0.0)),
-    ];
-
-    for (s0, s1, n) in sides {
-        for i in 0..16 {
-            let t = i as f64 / 15.0;
-            let lx = s0.0 + t * (s1.0 - s0.0);
-            let ly = s0.1 + t * (s1.1 - s0.1);
-            let (ix, iy) = frame.local_to_bed_mm(lx - n.0 * step_mm, ly - n.1 * step_mm);
-            let (ox, oy) = frame.local_to_bed_mm(lx + n.0 * (step_mm * 1.1), ly + n.1 * (step_mm * 1.1));
-            let (ipx, ipy) = img.mm_to_px(ix, iy);
-            let (opx, opy) = img.mm_to_px(ox, oy);
-            if let (Some(a), Some(b)) = (
-                img.sample_rgb_f32_bilinear(ipx, ipy),
-                img.sample_rgb_f32_bilinear(opx, opy),
-            ) {
-                sum += rgb_dist(a, b);
-                count += 1;
-            }
-        }
-    }
-    if count > 0 {
-        sum / count as f64
-    } else {
-        0.0
-    }
-}
-
-fn chin_border_consistency_score(img: &ScanImage, frame: &DetectedFrame, spec: &FormatSpec) -> f64 {
-    let hw = frame.width_mm * 0.5;
-    let hh = frame.height_mm * 0.5;
-    let rad = frame.rotation_deg.to_radians();
-    let (sin_a, cos_a) = rad.sin_cos();
-    let to_bed = |lx: f64, ly: f64| -> (f64, f64) {
-        (
-            frame.center_x_mm + lx * cos_a - ly * sin_a,
-            frame.center_y_mm + lx * sin_a + ly * cos_a,
-        )
-    };
-    let side_ref = sample_side_border_median(img, &to_bed, hw, hh, spec.border_side_mm);
-    let chin = sample_strip_stats(
-        img,
-        &to_bed,
-        -hw + spec.border_side_mm + 2.0,
-        hw - spec.border_side_mm - 2.0,
-        hh - spec.border_bottom_mm + 2.0,
-        hh - 2.0,
-    );
-    // Low distance to side border and low std dev inside the chin.
-    (40.0 - rgb_dist(chin.mean, side_ref)).clamp(-40.0, 40.0) - chin.std * 0.9
+    best
 }
 
 /// Estimate background median RGB and mean absolute deviation (MAD) from outer border strips.
@@ -787,6 +1004,127 @@ fn morph_open(src: &[bool], w: usize, h: usize, r: i32) -> Vec<bool> {
 struct Component {
     count: usize,
     boundary_pts: Vec<(usize, usize)>,
+    pixels: Vec<(usize, usize)>,
+}
+
+/// Split an oversized / halo-bridged component into individual print components using
+/// iterative morphological erosion to discover `2..=6` interior seeds, followed by
+/// multi-source BFS watershed assignment.
+fn split_bridged_component(comp: &Component, _img_w: usize, _img_h: usize, ppm: f64) -> Vec<Component> {
+    if comp.pixels.is_empty() {
+        return Vec::new();
+    }
+    let mut min_x = usize::MAX;
+    let mut min_y = usize::MAX;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for &(x, y) in &comp.pixels {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    let lw = max_x - min_x + 1;
+    let lh = max_y - min_y + 1;
+    let mut local_mask = vec![false; lw * lh];
+    for &(x, y) in &comp.pixels {
+        local_mask[(y - min_y) * lw + (x - min_x)] = true;
+    }
+
+    let min_seed_px = (1200.0 * ppm * ppm).max(20.0) as usize;
+    let mut seed_labels = vec![0u16; lw * lh];
+    let mut num_seeds = 0u16;
+
+    for radius_mm in [2.5f64, 4.5, 7.0, 9.5] {
+        let r = (radius_mm * ppm).round().max(1.0) as i32;
+        let eroded = morph_erode(&local_mask, lw, lh, r);
+        let seed_comps = connected_components(&eroded, lw, lh);
+        let valid: Vec<&Component> = seed_comps
+            .iter()
+            .filter(|sc| sc.count >= min_seed_px)
+            .collect();
+        if valid.len() >= 2 && valid.len() <= 6 {
+            seed_labels.fill(0);
+            for (idx, sc) in valid.iter().enumerate() {
+                let lbl = (idx + 1) as u16;
+                for &(lx, ly) in &sc.pixels {
+                    seed_labels[ly * lw + lx] = lbl;
+                }
+            }
+            num_seeds = valid.len() as u16;
+            break;
+        }
+    }
+
+    if num_seeds < 2 {
+        return Vec::new();
+    }
+
+    // Multi-source BFS watershed inside `local_mask`.
+    let mut q = std::collections::VecDeque::new();
+    for ly in 0..lh {
+        for lx in 0..lw {
+            let idx = ly * lw + lx;
+            if seed_labels[idx] > 0 {
+                q.push_back((lx, ly));
+            }
+        }
+    }
+    while let Some((lx, ly)) = q.pop_front() {
+        let lbl = seed_labels[ly * lw + lx];
+        let neighbors = [
+            (lx.wrapping_sub(1), ly, lx > 0),
+            (lx + 1, ly, lx + 1 < lw),
+            (lx, ly.wrapping_sub(1), ly > 0),
+            (lx, ly + 1, ly + 1 < lh),
+        ];
+        for (nx, ny, ok) in neighbors {
+            if !ok {
+                continue;
+            }
+            let nidx = ny * lw + nx;
+            if local_mask[nidx] && seed_labels[nidx] == 0 {
+                seed_labels[nidx] = lbl;
+                q.push_back((nx, ny));
+            }
+        }
+    }
+
+    let mut counts = vec![0usize; num_seeds as usize];
+    let mut boundaries: Vec<Vec<(usize, usize)>> = vec![Vec::new(); num_seeds as usize];
+    for ly in 0..lh {
+        for lx in 0..lw {
+            let idx = ly * lw + lx;
+            let lbl = seed_labels[idx];
+            if lbl == 0 {
+                continue;
+            }
+            let s = (lbl - 1) as usize;
+            counts[s] += 1;
+            let mut is_b = lx == 0 || ly == 0 || lx + 1 == lw || ly + 1 == lh;
+            if !is_b {
+                is_b = seed_labels[idx - 1] != lbl
+                    || seed_labels[idx + 1] != lbl
+                    || seed_labels[idx - lw] != lbl
+                    || seed_labels[idx + lw] != lbl;
+            }
+            if is_b {
+                boundaries[s].push((min_x + lx, min_y + ly));
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(num_seeds as usize);
+    for s in 0..(num_seeds as usize) {
+        if counts[s] > 0 && boundaries[s].len() >= 8 {
+            out.push(Component {
+                count: counts[s],
+                boundary_pts: std::mem::take(&mut boundaries[s]),
+                pixels: Vec::new(),
+            });
+        }
+    }
+    out
 }
 
 /// 4-connected BFS component labeling collecting boundary pixels for convex hull fitting.
@@ -805,9 +1143,11 @@ fn connected_components(mask: &[bool], w: usize, h: usize) -> Vec<Component> {
             stack.push((sx, sy));
             let mut count = 0usize;
             let mut boundary_pts = Vec::new();
+            let mut pixels = Vec::new();
 
             while let Some((x, y)) = stack.pop() {
                 count += 1;
+                pixels.push((x, y));
                 let mut is_boundary = x == 0 || y == 0 || x + 1 == w || y + 1 == h;
                 let neighbors = [
                     (x.wrapping_sub(1), y, x > 0),
@@ -833,6 +1173,7 @@ fn connected_components(mask: &[bool], w: usize, h: usize) -> Vec<Component> {
             comps.push(Component {
                 count,
                 boundary_pts,
+                pixels,
             });
         }
     }
@@ -1021,5 +1362,150 @@ mod tests {
             "frame 1 rotation={}",
             res.frames[1].rotation_deg
         );
+    }
+
+    #[test]
+    fn detects_four_tightly_packed_mixed_prints_on_white_lid_with_halos() {
+        let dpi = 55.0;
+        let ppm = dpi / MM_PER_INCH;
+        let w = (215.9 * ppm).round() as u32;
+        let h = (297.2 * ppm).round() as u32;
+        let mut data = vec![0u8; (w * h * 3) as usize];
+        for px in data.chunks_exact_mut(3) {
+            px[0] = 252;
+            px[1] = 253;
+            px[2] = 253;
+        }
+
+        let placements: &[(InstantFormat, f64, f64, f64, [u8; 3])] = &[
+            (InstantFormat::Polaroid600, 56.0, 68.0, 3.0, [242, 240, 234]),
+            (InstantFormat::InstaxMini, 148.0, 64.0, 177.0, [244, 244, 242]),
+            (InstantFormat::InstaxSquare, 56.0, 200.0, -5.0, [238, 240, 236]),
+            (InstantFormat::InstaxWide, 150.0, 204.0, 92.0, [240, 238, 232]),
+        ];
+
+        for &(fmt, cx_mm, cy_mm, angle_deg, border) in placements {
+            let spec = fmt.spec().unwrap();
+            let hw = spec.outer_w_mm * 0.5;
+            let hh = spec.outer_h_mm * 0.5;
+            let inner_y0 = -hh + spec.border_top_mm;
+            let inner_y1 = hh - spec.border_bottom_mm;
+            let inner_hw = spec.inner_w_mm * 0.5;
+            let rad = angle_deg.to_radians();
+            let (sin_a, cos_a) = rad.sin_cos();
+
+            for y in 0..h {
+                for x in 0..w {
+                    let bx = (x as f64 + 0.5) / ppm;
+                    let by = (y as f64 + 0.5) / ppm;
+                    let dx = bx - cx_mm;
+                    let dy = by - cy_mm;
+                    let lx = dx * cos_a + dy * sin_a;
+                    let ly = -dx * sin_a + dy * cos_a;
+                    let idx = (y * w + x) as usize * 3;
+                    if lx.abs() <= hw && ly.abs() <= hh {
+                        if lx.abs() <= inner_hw && ly >= inner_y0 && ly <= inner_y1 {
+                            data[idx] = 42;
+                            data[idx + 1] = 58;
+                            data[idx + 2] = 92;
+                        } else {
+                            data[idx] = border[0];
+                            data[idx + 1] = border[1];
+                            data[idx + 2] = border[2];
+                        }
+                    } else if data[idx] > 240 && lx.abs() <= hw + 10.0 && ly.abs() <= hh + 10.0 {
+                        // Realistic soft lid-lift shadow fading from 230 at paper edge to 252 at +10mm.
+                        let edge_d = (lx.abs() - hw).max(ly.abs() - hh).max(0.0);
+                        let t = (edge_d / 10.0).clamp(0.0, 1.0);
+                        let v = (230.0 + t * 22.0).round() as u8;
+                        data[idx] = v;
+                        data[idx + 1] = v;
+                        data[idx + 2] = v;
+                    }
+                }
+            }
+        }
+
+        let img = ScanImage::new_rgb8(w, h, dpi, (0.0, 0.0), data);
+        let res = detect_frames(&img, &DetectOptions::default());
+        assert_eq!(res.frames.len(), 4, "expected 4 prints, got {:?}", res.frames);
+        for &(fmt, cx_mm, cy_mm, angle_deg, _) in placements {
+            let m = res
+                .frames
+                .iter()
+                .find(|f| (f.center_x_mm - cx_mm).hypot(f.center_y_mm - cy_mm) < 6.0)
+                .unwrap_or_else(|| panic!("missing {:?} near ({cx_mm},{cy_mm}) in {:?}", fmt, res.frames));
+            assert_eq!(m.format, fmt, "format mismatch for {fmt:?}: got {:?}", m.format);
+            let aerr = normalize_angle_deg(m.rotation_deg - angle_deg).abs();
+            assert!(aerr < 1.5, "angle error for {fmt:?}: got {aerr:.2}° (det={}, truth={angle_deg})", m.rotation_deg);
+        }
+    }
+
+    #[test]
+    fn refit_frame_for_format_fixes_misidentified_instax_wide() {
+        let dpi = 100.0;
+        let ppm = dpi / MM_PER_INCH;
+        let w = (160.0 * ppm).round() as u32;
+        let h = (160.0 * ppm).round() as u32;
+        let cx = 80.0;
+        let cy = 80.0;
+        let true_angle = -6.0f64;
+        let spec = InstantFormat::InstaxWide.spec().unwrap();
+        let hw = spec.outer_w_mm * 0.5;
+        let hh = spec.outer_h_mm * 0.5;
+        let inner_y0 = -hh + spec.border_top_mm;
+        let inner_y1 = hh - spec.border_bottom_mm;
+        let inner_hw = spec.inner_w_mm * 0.5;
+        let rad = true_angle.to_radians();
+        let (sin_a, cos_a) = rad.sin_cos();
+
+        let mut data = vec![24u8; (w * h * 3) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let bx = (x as f64 + 0.5) / ppm;
+                let by = (y as f64 + 0.5) / ppm;
+                let dx = bx - cx;
+                let dy = by - cy;
+                let lx = dx * cos_a + dy * sin_a;
+                let ly = -dx * sin_a + dy * cos_a;
+                let idx = (y * w + x) as usize * 3;
+                if lx.abs() <= hw && ly.abs() <= hh {
+                    if lx.abs() <= inner_hw && ly >= inner_y0 && ly <= inner_y1 {
+                        data[idx] = 48;
+                        data[idx + 1] = 88;
+                        data[idx + 2] = 64;
+                    } else {
+                        data[idx] = 244;
+                        data[idx + 1] = 241;
+                        data[idx + 2] = 236;
+                    }
+                }
+            }
+        }
+
+        let img = ScanImage::new_rgb8(w, h, dpi, (0.0, 0.0), data);
+        let p_spec = InstantFormat::Polaroid600.spec().unwrap();
+        let mut frame = DetectedFrame {
+            id: "f1".into(),
+            label: "Polaroid 600 #1".into(),
+            format: InstantFormat::Polaroid600,
+            center_x_mm: cx,
+            center_y_mm: cy,
+            width_mm: p_spec.outer_w_mm,
+            height_mm: p_spec.outer_h_mm,
+            rotation_deg: true_angle + 90.0, // wrongly rotated 90° off
+            output_rotation_deg: 0,
+            trim_mm: 0.0,
+            enabled: true,
+            confidence: 0.5,
+            chin_confidence: 0.5,
+        };
+
+        refit_frame_for_format(&img, &mut frame, InstantFormat::InstaxWide);
+        assert_eq!(frame.format, InstantFormat::InstaxWide);
+        assert_eq!(frame.width_mm, spec.outer_w_mm);
+        assert_eq!(frame.height_mm, spec.outer_h_mm);
+        let aerr = normalize_angle_deg(frame.rotation_deg - true_angle).abs();
+        assert!(aerr < 1.0, "expected angle near {true_angle}°, got {:.2}°", frame.rotation_deg);
     }
 }

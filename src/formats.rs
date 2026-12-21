@@ -168,6 +168,35 @@ pub fn match_outer_mm(w_mm: f64, h_mm: f64, tol_ratio: f64) -> Option<FormatMatc
     best_match(w_mm, h_mm, tol_ratio, |s| (s.outer_w_mm, s.outer_h_mm))
 }
 
+/// Return all candidate outer-frame format matches within tolerance, sorted by best fit.
+pub fn match_outer_candidates_mm(w_mm: f64, h_mm: f64, tol_ratio: f64) -> Vec<FormatMatch> {
+    if w_mm <= 0.0 || h_mm <= 0.0 {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    for spec in STANDARD_FORMATS {
+        let (tw, th) = (spec.outer_w_mm, spec.outer_h_mm);
+        let try_swapped = (tw - th).abs() > 2.0;
+        let options: &[bool] = if try_swapped { &[false, true] } else { &[false] };
+        for &swapped in options {
+            let (ew, eh) = if swapped { (th, tw) } else { (tw, th) };
+            let err_w = (w_mm - ew).abs() / ew;
+            let err_h = (h_mm - eh).abs() / eh;
+            let max_err = err_w.max(err_h);
+            if max_err <= tol_ratio {
+                let score = (err_w * err_w + err_h * err_h).sqrt();
+                matches.push(FormatMatch {
+                    spec: *spec,
+                    axes_swapped: swapped,
+                    rel_error: score,
+                });
+            }
+        }
+    }
+    matches.sort_by(|a, b| a.rel_error.partial_cmp(&b.rel_error).unwrap_or(std::cmp::Ordering::Equal));
+    matches
+}
+
 /// Match an observed inner photograph window (in mm) against standard instant print formats.
 pub fn match_inner_mm(w_mm: f64, h_mm: f64, tol_ratio: f64) -> Option<FormatMatch> {
     best_match(w_mm, h_mm, tol_ratio, |s| (s.inner_w_mm, s.inner_h_mm))

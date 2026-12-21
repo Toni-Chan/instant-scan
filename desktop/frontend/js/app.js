@@ -39,6 +39,7 @@
     savedByFrameId: new Map(),
     savedHistory: [],
     previewBatchSeq: 0,
+    framePreviewSeq: new Map(),
     framePreviewTimers: new Map(),
     allPreviewTimer: null,
     lightbox: { mode: null, index: 0 },
@@ -961,6 +962,8 @@
     if (clearSaved) {
       state.savedByFrameId.delete(frame.id);
     }
+    const fSeq = (state.framePreviewSeq.get(frame.id) || 0) + 1;
+    state.framePreviewSeq.set(frame.id, fSeq);
     const timer = setTimeout(async () => {
       state.framePreviewTimers.delete(frame.id);
       if (!state.prescan) return;
@@ -972,6 +975,7 @@
           adjustments: state.adjustments,
           reframe: state.reframe,
         });
+        if (state.framePreviewSeq.get(current.id) !== fSeq) return;
         state.previewUrls.set(current.id, url);
         updateFrameCardImageInPlace(current.id);
         if (el.lightboxDialog.open && state.lightbox.mode === "frames") {
@@ -998,7 +1002,13 @@
       state.allPreviewTimer = null;
       if (!state.prescan || state.frames.length === 0) return;
       const seq = ++state.previewBatchSeq;
-      const snapshot = state.frames.map((f) => ({ ...f }));
+      const frameSeqSnapshot = new Map();
+      const snapshot = state.frames.map((f) => {
+        const nextFSeq = (state.framePreviewSeq.get(f.id) || 0) + 1;
+        state.framePreviewSeq.set(f.id, nextFSeq);
+        frameSeqSnapshot.set(f.id, nextFSeq);
+        return { ...f };
+      });
       const adj = {
         ...state.adjustments,
         curve_points: clonePoints(state.adjustments.curve_points),
@@ -1012,6 +1022,7 @@
           try {
             const url = await invoke("preview_frame", { frame: f, adjustments: adj, reframe: rf });
             if (seq !== state.previewBatchSeq) return;
+            if (state.framePreviewSeq.get(f.id) !== frameSeqSnapshot.get(f.id)) return;
             state.previewUrls.set(f.id, url);
             updateFrameCardImageInPlace(f.id);
             if (el.lightboxDialog.open && state.lightbox.mode === "frames") {
@@ -1837,20 +1848,58 @@
     notifyUserActivity();
   });
 
-  el.inpFormat.addEventListener("change", () => {
+  el.inpFormat.addEventListener("change", async () => {
     const f = selectedFrame();
     if (!f) return;
-    f.format = el.inpFormat.value;
-    const spec = FORMAT_DIMS[f.format];
-    if (spec && f.format !== "custom") {
-      f.width_mm = spec.w;
-      f.height_mm = spec.h;
+    const oldSpec = FORMAT_DIMS[f.format];
+    const newFmt = el.inpFormat.value;
+    const newSpec = FORMAT_DIMS[newFmt];
+
+    state.activeTab = "frames";
+    state.previewBatchSeq += 1;
+    state.previewUrls.delete(f.id);
+    state.savedByFrameId.delete(f.id);
+
+    f.format = newFmt;
+    if (newSpec && newFmt !== "custom") {
+      f.width_mm = newSpec.w;
+      f.height_mm = newSpec.h;
+      if (oldSpec && f.label.startsWith(`${oldSpec.short} #`)) {
+        f.label = f.label.replace(oldSpec.short, newSpec.short);
+      }
     }
     f.output_rotation_deg = normCardinalDeg(state.formatDefaultAngles[f.format] || 0);
-    state.savedByFrameId.delete(f.id);
     renderUI();
-    schedulePreview(f, 0, true);
     notifyUserActivity();
+
+    if (state.prescan && newFmt !== "custom") {
+      try {
+        const refitted = await invoke("refit_frame_format", { frame: f, newFormat: newFmt });
+        const cur = state.frames.find((x) => x.id === f.id);
+        if (cur && cur.format === newFmt) {
+          cur.center_x_mm = refitted.center_x_mm;
+          cur.center_y_mm = refitted.center_y_mm;
+          cur.width_mm = refitted.width_mm;
+          cur.height_mm = refitted.height_mm;
+          cur.rotation_deg = refitted.rotation_deg;
+          cur.output_rotation_deg = refitted.output_rotation_deg;
+          cur.chin_confidence = refitted.chin_confidence;
+          setStatus(`Refitted ${cur.label} (${cur.rotation_deg.toFixed(1)}°)`);
+          renderUI();
+          schedulePreview(cur, 0, true);
+          if (el.lightboxDialog.open && state.lightbox.mode === "frames") {
+            renderLightbox();
+          }
+          return;
+        }
+      } catch (err) {
+        console.warn("refit_frame_format failed:", err);
+      }
+    }
+    schedulePreview(f, 0, true);
+    if (el.lightboxDialog.open && state.lightbox.mode === "frames") {
+      renderLightbox();
+    }
   });
 
   function rotateSelected(delta) {

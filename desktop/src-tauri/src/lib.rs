@@ -7,11 +7,12 @@ use instant_scan_core::scanner::virtual_bed::VirtualFlatbedScanner;
 use instant_scan_core::{
     align_frame_to_inner_window, companion_output_path, detect_frames, discover_scanners,
     estimate_fine_scan, open_scanner, plan_fine_scans_for_mode,
-    preview_frame_upright_with_reframe, process_rectified_frame, save_scan_image,
-    write_scan_image_to_path, AppSettings, BackendKind, BackgroundMode, BitDepth,
+    preview_frame_upright_with_reframe, process_rectified_frame, refit_frame_for_format,
+    save_scan_image, write_scan_image_to_path, AppSettings, BackendKind, BackgroundMode, BitDepth,
     ColorAdjustments, DetectOptions, DetectedBackground, DetectedFrame, ExportFormat,
-    ExportOptions, FineScanEstimate, FlatbedScanner, RectifyOptions, ReframeOptions, ScanError,
-    ScanImage, ScanPassMode, ScanProgress, ScanRequest, ScannerCapabilities, ScannerDescriptor,
+    ExportOptions, FineScanEstimate, FlatbedScanner, InstantFormat, RectifyOptions, ReframeOptions,
+    ScanError, ScanImage, ScanPassMode, ScanProgress, ScanRequest, ScannerCapabilities,
+    ScannerDescriptor,
 };
 use serde::Serialize;
 use tauri::{Emitter, Manager};
@@ -484,6 +485,29 @@ async fn auto_level_frame(
 }
 
 #[tauri::command]
+async fn refit_frame_format(
+    mut frame: DetectedFrame,
+    new_format: String,
+    state: tauri::State<'_, SharedAppState>,
+) -> Result<DetectedFrame, String> {
+    let fmt = InstantFormat::from_id(&new_format)
+        .ok_or_else(|| format!("unknown instant format: {new_format}"))?;
+    let shared = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || -> Result<DetectedFrame, String> {
+        let guard = shared.lock().map_err(|_| "state lock poisoned".to_string())?;
+        let prescan = guard
+            .prescan
+            .as_ref()
+            .ok_or_else(|| "no prescan available".to_string())?;
+        refit_frame_for_format(prescan, &mut frame, fmt);
+        frame.output_rotation_deg = guard.settings.default_angle_for(fmt);
+        Ok(frame)
+    })
+    .await
+    .map_err(|e| format!("refit_frame_format task failed: {e}"))?
+}
+
+#[tauri::command]
 async fn load_settings(state: tauri::State<'_, SharedAppState>) -> Result<AppSettings, String> {
     let shared = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || -> Result<AppSettings, String> {
@@ -862,6 +886,7 @@ pub fn run() {
             redetect_frames,
             preview_frame,
             auto_level_frame,
+            refit_frame_format,
             pick_output_dir,
             fine_scan_and_save,
         ])

@@ -459,6 +459,10 @@ pub fn align_frame_to_inner_window(
         let inlier_tol = if img.dpi >= 220.0 { 0.25 } else { 0.45 };
         let border_rgb = sample_frame_border_median(img, frame, hw, hh, b_side, b_top, b_bot);
 
+        let search_lr = iter_search.min((b_side * 0.72).max(1.2));
+        let search_top = iter_search.min((b_top * 0.72).max(1.2));
+        let search_bot = iter_search.min((b_bot * 0.60).max(1.5));
+
         let top = measure_inner_side(
             img,
             frame,
@@ -467,7 +471,7 @@ pub fn align_frame_to_inner_window(
             (0.0, -1.0),
             span_x,
             border_rgb,
-            iter_search,
+            search_top,
             step_mm,
             inlier_tol,
         );
@@ -479,7 +483,7 @@ pub fn align_frame_to_inner_window(
             (0.0, 1.0),
             span_x,
             border_rgb,
-            iter_search,
+            search_bot,
             step_mm,
             inlier_tol,
         );
@@ -491,7 +495,7 @@ pub fn align_frame_to_inner_window(
             (-1.0, 0.0),
             span_y,
             border_rgb,
-            iter_search,
+            search_lr,
             step_mm,
             inlier_tol,
         );
@@ -503,7 +507,7 @@ pub fn align_frame_to_inner_window(
             (1.0, 0.0),
             span_y,
             border_rgb,
-            iter_search,
+            search_lr,
             step_mm,
             inlier_tol,
         );
