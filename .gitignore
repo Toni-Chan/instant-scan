@@ -1,4 +1,5 @@
 /target
 desktop/src-tauri/target
+/dist
 .DS_Store
 *.swp
