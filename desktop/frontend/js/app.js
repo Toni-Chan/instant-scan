@@ -68,8 +68,12 @@
     autoScanEnabled: true,
     autoScanDelaySec: 10,
     autoScanRemainingSec: 0,
+    autoScanDeadlineMs: 0,
     autoScanInterval: null,
     autoScanDismissed: false,
+    previewsLoading: false,
+    isRefitting: false,
+    lastActivityResetMs: 0,
     prescanScanned: false,
     isScanning: false,
     isConnecting: false,
@@ -231,9 +235,18 @@
       state.autoScanInterval = null;
     }
     state.autoScanRemainingSec = 0;
+    state.autoScanDeadlineMs = 0;
     el.btnScanSave.textContent = "Fine Scan & Save";
     el.btnScanSave.classList.remove("countdown-active");
     updateCancelButton();
+  }
+
+  function isUserEditingControl() {
+    const active = document.activeElement;
+    if (!active) return false;
+    if (active === el.inpAutoScan) return false;
+    const tag = active.tagName;
+    return tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || Boolean(active.isContentEditable);
   }
 
   function canArmAutoScan() {
@@ -242,7 +255,12 @@
       !state.autoScanDismissed &&
       !state.prescanScanned &&
       !state.isScanning &&
+      !state.isConnecting &&
+      !state.isRefitting &&
+      !state.previewsLoading &&
       !state.drag &&
+      state.curveDragIdx === null &&
+      !el.lightboxDialog.open &&
       Boolean(state.prescan) &&
       state.frames.some((x) => x.enabled)
     );
@@ -258,21 +276,32 @@
   function resetAutoScanTimer() {
     clearAutoScanTimer();
     if (!canArmAutoScan()) return;
-    state.autoScanRemainingSec = Math.max(3, Math.min(120, Math.round(Number(state.autoScanDelaySec) || 10)));
+    const delaySec = Math.max(3, Math.min(120, Math.round(Number(state.autoScanDelaySec) || 10)));
+    state.autoScanDeadlineMs = Date.now() + delaySec * 1000;
+    state.autoScanRemainingSec = delaySec;
     updateAutoScanCountdownUI();
     state.autoScanInterval = setInterval(() => {
       if (!canArmAutoScan()) {
         clearAutoScanTimer();
         return;
       }
-      state.autoScanRemainingSec -= 1;
-      if (state.autoScanRemainingSec <= 0) {
+      if (isUserEditingControl()) {
+        state.autoScanDeadlineMs = Date.now() + delaySec * 1000;
+        if (state.autoScanRemainingSec !== delaySec) {
+          state.autoScanRemainingSec = delaySec;
+          updateAutoScanCountdownUI();
+        }
+        return;
+      }
+      const rem = Math.ceil((state.autoScanDeadlineMs - Date.now()) / 1000);
+      if (rem <= 0) {
         clearAutoScanTimer();
         runFineScanAndSave();
-      } else {
+      } else if (rem !== state.autoScanRemainingSec) {
+        state.autoScanRemainingSec = rem;
         updateAutoScanCountdownUI();
       }
-    }, 1000);
+    }, 250);
   }
 
   function notifyUserActivity() {
@@ -991,16 +1020,22 @@
     state.framePreviewTimers.set(frame.id, timer);
   }
 
-  function scheduleAllPreviews(delayMs = 90, clearSaved = false) {
+  function scheduleAllPreviews(delayMs = 90, clearSaved = false, armAutoScanAfter = false) {
     if (state.allPreviewTimer) clearTimeout(state.allPreviewTimer);
-    if (!state.prescan || state.frames.length === 0) return;
+    if (!state.prescan || state.frames.length === 0) {
+      state.previewsLoading = false;
+      return;
+    }
     if (clearSaved) {
       state.savedByFrameId.clear();
       renderGallery();
     }
     state.allPreviewTimer = setTimeout(async () => {
       state.allPreviewTimer = null;
-      if (!state.prescan || state.frames.length === 0) return;
+      if (!state.prescan || state.frames.length === 0) {
+        state.previewsLoading = false;
+        return;
+      }
       const seq = ++state.previewBatchSeq;
       const frameSeqSnapshot = new Map();
       const snapshot = state.frames.map((f) => {
@@ -1017,25 +1052,34 @@
         ...state.reframe,
         border_rgb: [...state.reframe.border_rgb],
       };
-      await Promise.all(
-        snapshot.map(async (f) => {
-          try {
-            const url = await invoke("preview_frame", { frame: f, adjustments: adj, reframe: rf });
-            if (seq !== state.previewBatchSeq) return;
-            if (state.framePreviewSeq.get(f.id) !== frameSeqSnapshot.get(f.id)) return;
-            state.previewUrls.set(f.id, url);
-            updateFrameCardImageInPlace(f.id);
-            if (el.lightboxDialog.open && state.lightbox.mode === "frames") {
-              const lbFrame = state.frames[state.lightbox.index];
-              if (lbFrame && lbFrame.id === f.id) {
-                renderLightbox();
+      try {
+        await Promise.all(
+          snapshot.map(async (f) => {
+            try {
+              const url = await invoke("preview_frame", { frame: f, adjustments: adj, reframe: rf });
+              if (seq !== state.previewBatchSeq) return;
+              if (state.framePreviewSeq.get(f.id) !== frameSeqSnapshot.get(f.id)) return;
+              state.previewUrls.set(f.id, url);
+              updateFrameCardImageInPlace(f.id);
+              if (el.lightboxDialog.open && state.lightbox.mode === "frames") {
+                const lbFrame = state.frames[state.lightbox.index];
+                if (lbFrame && lbFrame.id === f.id) {
+                  renderLightbox();
+                }
               }
+            } catch (err) {
+              console.warn("preview_frame failed:", err);
             }
-          } catch (err) {
-            console.warn("preview_frame failed:", err);
+          })
+        );
+      } finally {
+        if (seq === state.previewBatchSeq) {
+          state.previewsLoading = false;
+          if (armAutoScanAfter && canArmAutoScan()) {
+            resetAutoScanTimer();
           }
-        })
-      );
+        }
+      }
     }, delayMs);
   }
 
@@ -1142,6 +1186,7 @@
   function openLightbox(mode, index) {
     const list = mode === "saved" ? state.savedHistory : state.frames;
     if (!list.length) return;
+    clearAutoScanTimer();
     state.lightbox = {
       mode,
       index: Math.max(0, Math.min(list.length - 1, index)),
@@ -1717,7 +1762,6 @@
         setRawBedOpen(true);
       }
       renderUI();
-      scheduleAllPreviews(0, false);
       ok = true;
     } catch (err) {
       if (isCancelledError(err)) {
@@ -1733,7 +1777,12 @@
       hideProgressBar();
       setBusyControls(false);
       if (ok) {
-        resetAutoScanTimer();
+        if (state.frames.length > 0) {
+          state.previewsLoading = true;
+          scheduleAllPreviews(0, false, true);
+        } else {
+          state.previewsLoading = false;
+        }
       }
     }
   }
@@ -1792,6 +1841,9 @@
     if (e.target === el.lightboxDialog) {
       el.lightboxDialog.close();
     }
+  });
+  el.lightboxDialog.addEventListener("close", () => {
+    notifyUserActivity();
   });
 
   el.btnAddFrame.addEventListener("click", () => {
@@ -1873,6 +1925,8 @@
     notifyUserActivity();
 
     if (state.prescan && newFmt !== "custom") {
+      clearAutoScanTimer();
+      state.isRefitting = true;
       try {
         const refitted = await invoke("refit_frame_format", { frame: f, newFormat: newFmt });
         const cur = state.frames.find((x) => x.id === f.id);
@@ -1894,6 +1948,9 @@
         }
       } catch (err) {
         console.warn("refit_frame_format failed:", err);
+      } finally {
+        state.isRefitting = false;
+        notifyUserActivity();
       }
     }
     schedulePreview(f, 0, true);
@@ -1922,6 +1979,8 @@
   el.btnAutoLevel.addEventListener("click", async () => {
     const f = selectedFrame();
     if (!f || !state.prescan) return;
+    clearAutoScanTimer();
+    state.isRefitting = true;
     try {
       const aligned = await invoke("auto_level_frame", { frame: f });
       f.center_x_mm = aligned.center_x_mm;
@@ -1931,9 +1990,11 @@
       renderUI();
       schedulePreview(f, 0, true);
       setStatus(`Auto-leveled ${f.label} to ${f.rotation_deg.toFixed(2)}°`);
-      notifyUserActivity();
     } catch (err) {
       setStatus(`Auto-level failed: ${err}`);
+    } finally {
+      state.isRefitting = false;
+      notifyUserActivity();
     }
   });
 
@@ -2255,6 +2316,24 @@
     }
   });
 
+  const handleGlobalActivity = (e) => {
+    if (state.autoScanInterval === null) return;
+    const target = e.target;
+    if (target && typeof target.closest === "function") {
+      if (target.closest("#btn-scan-save, #btn-cancel, #inp-auto-scan, label[for='inp-auto-scan']")) {
+        return;
+      }
+    }
+    const now = Date.now();
+    if (now - state.lastActivityResetMs >= 350) {
+      state.lastActivityResetMs = now;
+      resetAutoScanTimer();
+    }
+  };
+  document.addEventListener("pointerdown", handleGlobalActivity, { passive: true });
+  document.addEventListener("keydown", handleGlobalActivity, { passive: true });
+  document.addEventListener("wheel", handleGlobalActivity, { passive: true });
+
   el.inpAutoScan.addEventListener("change", () => {
     state.autoScanEnabled = el.inpAutoScan.checked;
     scheduleSaveSettings(0);
@@ -2263,21 +2342,35 @@
       resetAutoScanTimer();
     } else {
       clearAutoScanTimer();
+      if (!state.isScanning && !state.isConnecting) {
+        setStatus("Auto fine scan disabled");
+      }
     }
   });
 
-  for (const evt of ["input", "change"]) {
-    el.inpAutoDelay.addEventListener(evt, () => {
-      const parsed = Math.round(Number(el.inpAutoDelay.value));
-      if (Number.isFinite(parsed)) {
-        state.autoScanDelaySec = Math.max(3, Math.min(120, parsed));
-        scheduleSaveSettings(250);
-        if (state.autoScanInterval !== null) {
-          resetAutoScanTimer();
-        }
+  el.inpAutoDelay.addEventListener("input", () => {
+    const raw = el.inpAutoDelay.value.trim();
+    if (raw === "") return;
+    const parsed = Math.round(Number(raw));
+    if (Number.isFinite(parsed) && parsed >= 3 && parsed <= 120) {
+      state.autoScanDelaySec = parsed;
+      scheduleSaveSettings(250);
+      if (state.autoScanInterval !== null) {
+        resetAutoScanTimer();
       }
-    });
-  }
+    }
+  });
+
+  el.inpAutoDelay.addEventListener("change", () => {
+    const parsed = Math.round(Number(el.inpAutoDelay.value));
+    const clamped = Number.isFinite(parsed) ? Math.max(3, Math.min(120, parsed)) : 10;
+    state.autoScanDelaySec = clamped;
+    el.inpAutoDelay.value = String(clamped);
+    scheduleSaveSettings(0);
+    if (state.autoScanInterval !== null) {
+      resetAutoScanTimer();
+    }
+  });
 
   async function runFineScanAndSave() {
     if (state.isScanning || !state.frames.some((x) => x.enabled)) return;

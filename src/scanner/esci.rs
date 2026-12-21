@@ -52,6 +52,7 @@ impl EsciIdentity {
 pub struct EsciSession<C: EsciChannel> {
     channel: C,
     trace: bool,
+    desynced: bool,
 }
 
 impl<C: EsciChannel> EsciSession<C> {
@@ -59,7 +60,11 @@ impl<C: EsciChannel> EsciSession<C> {
         let trace = std::env::var("INSTANT_SCAN_ESCI_TRACE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        Self { channel, trace }
+        Self {
+            channel,
+            trace,
+            desynced: false,
+        }
     }
 
     pub fn into_inner(self) -> C {
@@ -122,6 +127,7 @@ impl<C: EsciChannel> EsciSession<C> {
     pub fn reset(&mut self) -> Result<(), ScanError> {
         self.write_traced(&[ESC, b'@'])?;
         self.expect_ack("ESC @")?;
+        self.desynced = false;
         Ok(())
     }
 
@@ -243,6 +249,11 @@ impl<C: EsciChannel> EsciSession<C> {
         cancel: &AtomicBool,
         on_progress: &mut dyn FnMut(f32),
     ) -> Result<ScanImage, ScanError> {
+        if self.desynced {
+            return Err(ScanError::Protocol(
+                "scanner stream desynced after previous error — reconnect scanner".into(),
+            ));
+        }
         if cancel.load(Ordering::Acquire) {
             return Err(ScanError::Cancelled);
         }
@@ -400,6 +411,7 @@ impl<C: EsciChannel> EsciSession<C> {
             return Err(ScanError::Cancelled);
         }
         on_progress(0.0);
+        self.desynced = true;
         self.write_traced(&[FS, b'G'])?;
         // Verified Interpreter 282 FS G protocol:
         //   1. Write [0x1C, 0x47] (FS G)
@@ -430,6 +442,7 @@ impl<C: EsciChannel> EsciSession<C> {
             );
         }
         if (status & 0x80) != 0 && block_size == 0 {
+            self.desynced = false;
             return Err(ScanError::Protocol("FS G: immediate EOF with 0-byte block".into()));
         }
         if block_size == 0 || block_size > 64 * 1024 * 1024 || last_size > 64 * 1024 * 1024 {
@@ -440,10 +453,8 @@ impl<C: EsciChannel> EsciSession<C> {
 
         let mut last_reported_pct: i32 = -1;
         for b_idx in 0..total_blocks {
-            if cancel.load(Ordering::Acquire) {
-                let _ = self.cancel();
-                return Err(ScanError::Cancelled);
-            }
+            // Never call INTWrite(CAN) while Interpreter 282 is in m_nPhase == 2 waiting for
+            // INTRead(chunk); always complete the pending block read first so m_nPhase returns to 0.
             let len = if b_idx + 1 == total_blocks && last_size > 0 {
                 last_size
             } else {
@@ -453,6 +464,16 @@ impl<C: EsciChannel> EsciSession<C> {
             self.channel.read(&mut chunk).map_err(|e| {
                 ScanError::Protocol(format!("FS G block {b_idx}/{total_blocks} ({len}B): {e}"))
             })?;
+            if cancel.load(Ordering::Acquire) {
+                if b_idx + 1 < total_blocks {
+                    if self.cancel().is_ok() {
+                        self.desynced = false;
+                    }
+                } else {
+                    self.desynced = false;
+                }
+                return Err(ScanError::Cancelled);
+            }
             if self.trace && (b_idx == 0 || b_idx == 50) {
                 let preview: String = chunk
                     .iter()
@@ -470,16 +491,13 @@ impl<C: EsciChannel> EsciSession<C> {
                 on_progress(frac.clamp(0.0, 1.0));
             }
             if b_idx + 1 < total_blocks {
-                if cancel.load(Ordering::Acquire) {
-                    let _ = self.cancel();
-                    return Err(ScanError::Cancelled);
-                }
                 self.channel.write(&[ACK]).map_err(|e| {
                     ScanError::Protocol(format!("FS G ACK after block {b_idx}/{total_blocks}: {e}"))
                 })?;
             }
         }
 
+        self.desynced = false;
         if cancel.load(Ordering::Acquire) {
             return Err(ScanError::Cancelled);
         }
@@ -554,12 +572,9 @@ impl<C: EsciChannel> EsciSession<C> {
         }
         on_progress(0.0);
         let mut last_reported_pct: i32 = -1;
+        self.desynced = true;
         self.channel.write(&[ESC, b'G'])?;
         loop {
-            if cancel.load(Ordering::Acquire) {
-                let _ = self.cancel();
-                return Err(ScanError::Cancelled);
-            }
             let mut hdr = [0u8; 6];
             self.read_exact(&mut hdr)?;
             if hdr[0] != STX {
@@ -584,11 +599,17 @@ impl<C: EsciChannel> EsciSession<C> {
                 }
             }
             if status & 0x80 != 0 {
+                self.desynced = false;
+                if cancel.load(Ordering::Acquire) {
+                    return Err(ScanError::Cancelled);
+                }
                 on_progress(1.0);
                 break;
             }
             if cancel.load(Ordering::Acquire) {
-                let _ = self.cancel();
+                if self.cancel().is_ok() {
+                    self.desynced = false;
+                }
                 return Err(ScanError::Cancelled);
             }
             self.channel.write(&[ACK])?;
@@ -600,11 +621,12 @@ impl<C: EsciChannel> EsciSession<C> {
         assemble_scan_image(w_px, h_px, dpi as f64, origin_mm, bit_depth, &raw)
     }
 
-    /// Best-effort cancel command (`CAN`).
+    /// Cancel the active scan (`CAN`) and consume the 1-byte reply so the interpreter
+    /// state machine transitions cleanly back to idle phase 0.
     pub fn cancel(&mut self) -> Result<(), ScanError> {
         self.channel.write(&[CAN])?;
         let mut b = [0u8; 1];
-        let _ = self.channel.read(&mut b);
+        self.channel.read(&mut b)?;
         Ok(())
     }
 }
@@ -1151,5 +1173,90 @@ mod tests {
         assert_eq!(fs_w[33], 0x80);
         assert_eq!(u16::from_le_bytes([fs_w[42], fs_w[43]]), 10000);
         assert_eq!(written.iter().filter(|w| *w == &[ACK]).count(), 1);
+    }
+
+    #[test]
+    fn test_fs_g_cancel_during_header_reads_block0_before_can() {
+        use std::sync::Arc;
+
+        struct PhaseAwareChannel {
+            events: Vec<String>,
+            to_read: VecDeque<u8>,
+            cancel: Arc<AtomicBool>,
+            read_calls: usize,
+        }
+
+        impl EsciChannel for PhaseAwareChannel {
+            fn write(&mut self, data: &[u8]) -> Result<(), ScanError> {
+                if data == [CAN] {
+                    self.events.push("write:CAN".to_string());
+                } else if data == [ACK] {
+                    self.events.push("write:ACK".to_string());
+                } else {
+                    self.events.push(format!("write:{}B", data.len()));
+                }
+                Ok(())
+            }
+            fn read(&mut self, buf: &mut [u8]) -> Result<(), ScanError> {
+                self.read_calls += 1;
+                for slot in buf.iter_mut() {
+                    *slot = self
+                        .to_read
+                        .pop_front()
+                        .ok_or_else(|| ScanError::Protocol("mock EOF".into()))?;
+                }
+                self.events.push(format!("read:{}:{}B", self.read_calls, buf.len()));
+                // Trip cancel during read #5 (the 14-byte FS G header), when Interpreter 282
+                // has just entered m_nPhase == 2 and expects INTRead(block0) before CAN.
+                if self.read_calls == 5 {
+                    self.cancel.store(true, Ordering::Release);
+                }
+                Ok(())
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut to_read = VecDeque::new();
+        to_read.extend([ACK, ACK, ACK, ACK]);
+
+        let mut hdr = [0u8; 14];
+        hdr[0] = STX;
+        hdr[1] = 0x02;
+        hdr[2..6].copy_from_slice(&6u32.to_le_bytes());
+        hdr[6..10].copy_from_slice(&1u32.to_le_bytes());
+        hdr[10..14].copy_from_slice(&6u32.to_le_bytes());
+        to_read.extend(hdr);
+        to_read.extend([10u8, 30, 50, 20, 40, 60]); // block 0
+        to_read.push_back(ACK); // reply to CAN
+
+        let ch = PhaseAwareChannel {
+            events: Vec::new(),
+            to_read,
+            cancel: Arc::clone(&cancel),
+            read_calls: 0,
+        };
+        let id = EsciIdentity::default_v600();
+        let req = ScanRequest {
+            rect_mm: crate::scanner::ScanRectMm {
+                x_mm: 0.0,
+                y_mm: 0.0,
+                width_mm: 2.0 / (50.0 / MM_PER_INCH),
+                height_mm: 2.0 / (50.0 / MM_PER_INCH),
+            },
+            dpi: 50,
+            bit_depth: BitDepth::Bits8,
+            preview: false,
+        };
+
+        let mut session = EsciSession::new(ch);
+        let res = session.scan_reflective_cancellable(&req, &id, &cancel);
+        assert!(matches!(res, Err(ScanError::Cancelled)));
+        assert!(!session.desynced);
+
+        let events = session.into_inner().events;
+        let blk0_pos = events.iter().position(|e| e == "read:6:6B").expect("block 0 must be read");
+        let can_pos = events.iter().position(|e| e == "write:CAN").expect("CAN must be sent");
+        assert!(blk0_pos < can_pos, "block 0 must complete before CAN: {events:?}");
+        assert!(!events[blk0_pos..].contains(&"write:ACK".to_string()));
     }
 }

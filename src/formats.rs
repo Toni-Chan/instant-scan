@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstantFormat {
+    #[serde(rename = "polaroid_600", alias = "polaroid600")]
     Polaroid600,
     PolaroidGo,
     InstaxMini,
@@ -231,4 +232,29 @@ pub fn match_inner_candidates_mm(w_mm: f64, h_mm: f64, tol_ratio: f64) -> Vec<Fo
     }
     matches.sort_by(|a, b| a.rel_error.partial_cmp(&b.rel_error).unwrap_or(std::cmp::Ordering::Equal));
     matches
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instant_format_serde_matches_id() {
+        let all = [
+            InstantFormat::Polaroid600,
+            InstantFormat::PolaroidGo,
+            InstantFormat::InstaxMini,
+            InstantFormat::InstaxSquare,
+            InstantFormat::InstaxWide,
+            InstantFormat::Custom,
+        ];
+        for fmt in all {
+            let expected = format!("\"{}\"", fmt.id());
+            assert_eq!(serde_json::to_string(&fmt).unwrap(), expected);
+            let decoded: InstantFormat = serde_json::from_str(&expected).unwrap();
+            assert_eq!(decoded, fmt);
+        }
+        let legacy: InstantFormat = serde_json::from_str("\"polaroid600\"").unwrap();
+        assert_eq!(legacy, InstantFormat::Polaroid600);
+    }
 }
