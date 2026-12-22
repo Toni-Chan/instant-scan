@@ -1,11 +1,12 @@
 //! Image exporters: PNG (8/16-bit), uncompressed TIFF (8/16-bit with DPI & ICC tags), and JPEG.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::Local;
 use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ColorType, ImageEncoder};
 use serde::{Deserialize, Serialize};
 
@@ -150,8 +151,9 @@ pub fn write_scan_image_to_path(
 }
 
 fn write_png(img: &ScanImage, path: &Path) -> Result<(), ScanError> {
-    let mut file = File::create(path)?;
-    let encoder = image::codecs::png::PngEncoder::new(&mut file);
+    let file = File::create(path)?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    let encoder = PngEncoder::new_with_quality(&mut writer, CompressionType::Fast, FilterType::Sub);
     match &img.pixels {
         ImagePixels::Rgb8(buf) => {
             encoder.write_image(buf, img.width, img.height, ColorType::Rgb8.into())?;
@@ -165,14 +167,17 @@ fn write_png(img: &ScanImage, path: &Path) -> Result<(), ScanError> {
             encoder.write_image(&be, img.width, img.height, ColorType::Rgb16.into())?;
         }
     }
+    writer.flush()?;
     Ok(())
 }
 
 fn write_jpeg(img: &ScanImage, path: &Path, quality: u8) -> Result<(), ScanError> {
     let rgb = img.to_rgb8_image();
-    let mut file = File::create(path)?;
-    let encoder = JpegEncoder::new_with_quality(&mut file, quality.clamp(1, 100));
+    let file = File::create(path)?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    let encoder = JpegEncoder::new_with_quality(&mut writer, quality.clamp(1, 100));
     encoder.write_image(rgb.as_raw(), rgb.width(), rgb.height(), ColorType::Rgb8.into())?;
+    writer.flush()?;
     Ok(())
 }
 

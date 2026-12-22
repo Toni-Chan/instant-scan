@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use instant_scan_core::scanner::virtual_bed::{preset_ground_truth, VirtualBedPreset, VirtualFlatbedScanner};
 use instant_scan_core::{
     detect_frames, next_output_path, plan_fine_scans, rectify_frame, save_scan_image,
@@ -198,7 +196,7 @@ fn planner_merges_overlapping_y_only() {
 
 #[test]
 fn export_png_tiff_jpeg_and_no_overwrite() {
-    let dir = PathBuf::from(format!("/tmp/instant_scan_export_test_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("instant_scan_export_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 

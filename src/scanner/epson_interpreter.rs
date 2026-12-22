@@ -57,6 +57,9 @@ pub struct EpsonModelSpec {
     pub bed_width_mm: f64,
     pub bed_height_mm: f64,
     pub supported_dpis: &'static [u32],
+    /// True when the scanner's optical origin (0, 0) is rotated 180° relative to the physical
+    /// flatbed orientation facing the user (e.g. Epson Perfection V37 / V370 Photo).
+    pub rotate_bed_180: bool,
 }
 
 pub const KNOWN_EPSON_MODELS: &[EpsonModelSpec] = &[
@@ -69,6 +72,7 @@ pub const KNOWN_EPSON_MODELS: &[EpsonModelSpec] = &[
         bed_width_mm: 215.9,
         bed_height_mm: 297.18,
         supported_dpis: &[75, 100, 150, 300, 600, 1200, 2400, 3200],
+        rotate_bed_180: false,
     },
     EpsonModelSpec {
         model_id: "ES00AD",
@@ -79,16 +83,18 @@ pub const KNOWN_EPSON_MODELS: &[EpsonModelSpec] = &[
         bed_width_mm: 215.9,
         bed_height_mm: 297.18,
         supported_dpis: &[75, 100, 150, 300, 600, 1200, 2400],
+        rotate_bed_180: false,
     },
     EpsonModelSpec {
         model_id: "ES00DD",
         product_id: 0x014A,
         name: "EPSON Perfection V37 / V370 Photo",
         bundle_name: "Interpreter DD.bundle",
-        icc_name: None,
+        icc_name: Some("PERV370R.ICC"),
         bed_width_mm: 215.9,
         bed_height_mm: 297.18,
         supported_dpis: &[75, 100, 150, 300, 600, 1200, 2400, 3200],
+        rotate_bed_180: true,
     },
     EpsonModelSpec {
         model_id: "ES00EB",
@@ -99,6 +105,7 @@ pub const KNOWN_EPSON_MODELS: &[EpsonModelSpec] = &[
         bed_width_mm: 215.9,
         bed_height_mm: 297.18,
         supported_dpis: &[75, 100, 150, 300, 600, 1200, 2400, 4800],
+        rotate_bed_180: false,
     },
     EpsonModelSpec {
         model_id: "ES0283",
@@ -109,6 +116,7 @@ pub const KNOWN_EPSON_MODELS: &[EpsonModelSpec] = &[
         bed_width_mm: 215.9,
         bed_height_mm: 297.18,
         supported_dpis: &[75, 100, 150, 300, 600, 1200, 2400, 4800],
+        rotate_bed_180: false,
     },
 ];
 
@@ -166,16 +174,26 @@ pub struct BundleProbeResult {
     pub missing_symbols: Vec<String>,
 }
 
-/// Base directory to search for Epson Scan 2 `Models/ES*` bundles.
+/// Base directory to search for Epson Scan 2 `Models/ES*` bundles (macOS)
+/// or Epson interpreter DLLs (Windows `System32`).
 pub fn models_root_dir() -> PathBuf {
     if let Ok(override_dir) = std::env::var("EPSON_INTERPRETER_DIR") {
         if !override_dir.trim().is_empty() {
             return PathBuf::from(override_dir);
         }
     }
-    PathBuf::from(DEFAULT_MODELS_DIR)
+    #[cfg(target_os = "windows")]
+    {
+        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        return PathBuf::from(sysroot).join("System32");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        PathBuf::from(DEFAULT_MODELS_DIR)
+    }
 }
 
+#[cfg(not(target_os = "windows"))]
 #[derive(Default)]
 struct ParsedHardwareInfo {
     model_name: Option<String>,
@@ -186,6 +204,7 @@ struct ParsedHardwareInfo {
     reflective_icc: Option<String>,
 }
 
+#[cfg(not(target_os = "windows"))]
 fn find_model_plist(model_dir: &Path, model_id: &str) -> Option<PathBuf> {
     let base = model_dir
         .join(format!("{model_id}.bundle"))
@@ -246,13 +265,14 @@ fn parse_model_plist(plist_path: &Path) -> ParsedHardwareInfo {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn parse_model_plist(_plist_path: &Path) -> ParsedHardwareInfo {
     ParsedHardwareInfo::default()
 }
 
 /// Scan the Epson Scan 2 models directory for all installed `ES*` model directories
 /// (including native `ESC/I-2` models that do not ship an `Interpreter *.bundle`).
+#[cfg(not(target_os = "windows"))]
 pub fn discover_installed_epson_models() -> Vec<InstalledEpsonModel> {
     let root = models_root_dir();
     let mut found = Vec::new();
@@ -332,6 +352,133 @@ pub fn discover_installed_epson_models() -> Vec<InstalledEpsonModel> {
     found
 }
 
+/// Windows discovery of Epson Scan interpreter DLLs (`esxuin*.dll`), firmware (`esfw*.bin`),
+/// and reflective ICC profiles. Extracts `Esxuin*.dll` / `Esfw*.bin` from `modusd.cab` into
+/// `%LOCALAPPDATA%\instant-scan\interpreters\<model_id>` if Windows hasn't copied them to `System32` yet.
+#[cfg(target_os = "windows")]
+pub fn discover_installed_epson_models() -> Vec<InstalledEpsonModel> {
+    let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let sys32 = PathBuf::from(&sysroot).join("System32");
+    let color_dir = sys32.join("spool").join("drivers").join("color");
+    let pf_x86 = std::env::var("ProgramFiles(x86)")
+        .unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
+    let local_app_data = std::env::var("LOCALAPPDATA").ok().map(PathBuf::from);
+    let override_dir = std::env::var("EPSON_INTERPRETER_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+
+    let mut found = Vec::new();
+    for spec in KNOWN_EPSON_MODELS {
+        let model_id = spec.model_id;
+        let model_lower = model_id.to_ascii_lowercase();
+        let suffix = model_id.trim_start_matches("ES").trim_start_matches('0');
+        let dll_name = format!("Esxuin{suffix}.dll");
+        let fw_name = format!("Esfw{suffix}.bin");
+
+        let cache_dir = local_app_data
+            .as_ref()
+            .map(|p| p.join("instant-scan").join("interpreters").join(model_id));
+
+        let mut search_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(ref d) = override_dir {
+            search_dirs.push(d.clone());
+        }
+        search_dirs.push(sys32.clone());
+        if let Some(ref d) = cache_dir {
+            search_dirs.push(d.clone());
+        }
+
+        let find_in_search_dirs = |target: &str| -> Option<PathBuf> {
+            search_dirs.iter().find_map(|d| find_file_ci(d, target))
+        };
+
+        let mut dll_path = find_in_search_dirs(&dll_name);
+        let mut fw_path = find_in_search_dirs(&fw_name);
+
+        let cab_path = PathBuf::from(&pf_x86)
+            .join("epson")
+            .join("escndv")
+            .join(&model_lower)
+            .join("modusd.cab");
+        let twain_dir = PathBuf::from(&sysroot)
+            .join("twain_32")
+            .join("escndv")
+            .join(&model_lower);
+
+        if (dll_path.is_none() || fw_path.is_none()) && cab_path.is_file() {
+            if let Some(ref dest) = cache_dir {
+                let _ = std::fs::create_dir_all(dest);
+                if dll_path.is_none() {
+                    if let Some(extracted) = extract_from_cab(&cab_path, &dll_name, dest) {
+                        dll_path = Some(extracted);
+                    }
+                }
+                if fw_path.is_none() {
+                    if let Some(extracted) = extract_from_cab(&cab_path, &fw_name, dest) {
+                        fw_path = Some(extracted);
+                    }
+                }
+            }
+        }
+
+        let icc_path = spec.icc_name.and_then(|icc| {
+            find_file_ci(&color_dir, icc)
+                .or_else(|| dll_path.as_ref().and_then(|p| p.parent()).and_then(|d| find_file_ci(d, icc)))
+        });
+
+        if dll_path.is_some() || cab_path.is_file() || twain_dir.is_dir() {
+            found.push(InstalledEpsonModel {
+                model_id: model_id.to_string(),
+                name: spec.name.to_string(),
+                product_id: Some(spec.product_id),
+                command_type: None,
+                protocol: None,
+                interpreter_name: Some(dll_name),
+                bundle_path: dll_path,
+                firmware_path: fw_path,
+                icc_path,
+                plist_path: None,
+            });
+        }
+    }
+    found.sort_by(|a, b| a.model_id.cmp(&b.model_id));
+    found
+}
+
+#[cfg(target_os = "windows")]
+fn find_file_ci(dir: &Path, target_name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case(target_name))
+                .unwrap_or(false)
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn extract_from_cab(cab_path: &Path, file_name: &str, dest_dir: &Path) -> Option<PathBuf> {
+    let status = std::process::Command::new("expand")
+        .arg(cab_path)
+        .arg(format!("-F:{file_name}"))
+        .arg(dest_dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    if !status.success() {
+        return None;
+    }
+    find_file_ci(dest_dir, file_name)
+}
+
 /// Scan the Epson Scan 2 models directory for installed `Interpreter *.bundle` bundles.
 pub fn discover_installed_bundles() -> Vec<DiscoveredBundle> {
     discover_installed_epson_models()
@@ -350,6 +497,7 @@ pub fn discover_installed_bundles() -> Vec<DiscoveredBundle> {
         .collect()
 }
 
+#[cfg(not(target_os = "windows"))]
 fn find_file_with_prefix(dir: &Path, prefix: &str, suffix: &str) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
     let pfx = prefix.to_ascii_lowercase();
@@ -364,6 +512,7 @@ fn find_file_with_prefix(dir: &Path, prefix: &str, suffix: &str) -> Option<PathB
     None
 }
 
+#[cfg(not(target_os = "windows"))]
 fn find_icc_in_dir(dir: &Path, target_name: &str) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
@@ -395,7 +544,66 @@ pub struct ConnectedEpsonDevice {
 }
 
 /// List connected USB devices with Epson VID `0x04B8`.
-#[cfg(feature = "usb")]
+#[cfg(target_os = "windows")]
+pub fn list_connected_epson_usb() -> Result<Vec<ConnectedEpsonDevice>, ScanError> {
+    let installed = discover_installed_epson_models();
+    let lookup_model = |pid: u16| -> (Option<String>, String) {
+        if let Some(spec) = KNOWN_EPSON_MODELS.iter().find(|s| s.product_id == pid) {
+            return (Some(spec.model_id.to_string()), spec.name.to_string());
+        }
+        if let Some(m) = installed.iter().find(|m| m.product_id == Some(pid)) {
+            return (Some(m.model_id.clone()), m.name.clone());
+        }
+        (None, format!("EPSON USB {:04X}:{:04X}", EPSON_VENDOR_ID, pid))
+    };
+
+    let mut out = Vec::new();
+    let mut seen_pids = std::collections::HashSet::new();
+
+    for d in crate::scanner::windows_usbscan::list_usbscan_devices() {
+        if d.vendor_id == EPSON_VENDOR_ID && seen_pids.insert(d.product_id) {
+            let (model_id, product_name) = lookup_model(d.product_id);
+            out.push(ConnectedEpsonDevice {
+                vendor_id: d.vendor_id,
+                product_id: d.product_id,
+                product_name,
+                serial: None,
+                model_id,
+            });
+        }
+    }
+
+    #[cfg(feature = "usb")]
+    {
+        use nusb::MaybeFuture;
+        if let Ok(iter) = nusb::list_devices().wait() {
+            for info in iter {
+                if info.vendor_id() == EPSON_VENDOR_ID {
+                    let pid = info.product_id();
+                    if seen_pids.insert(pid) {
+                        let (model_id, fallback_name) = lookup_model(pid);
+                        let product_name = info
+                            .product_string()
+                            .map(|s| s.to_string())
+                            .unwrap_or(fallback_name);
+                        out.push(ConnectedEpsonDevice {
+                            vendor_id: EPSON_VENDOR_ID,
+                            product_id: pid,
+                            product_name,
+                            serial: info.serial_number().map(|s| s.to_string()),
+                            model_id,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// List connected USB devices with Epson VID `0x04B8`.
+#[cfg(all(feature = "usb", not(target_os = "windows")))]
 pub fn list_connected_epson_usb() -> Result<Vec<ConnectedEpsonDevice>, ScanError> {
     use nusb::MaybeFuture;
 
@@ -433,7 +641,7 @@ pub fn list_connected_epson_usb() -> Result<Vec<ConnectedEpsonDevice>, ScanError
     Ok(out)
 }
 
-#[cfg(not(feature = "usb"))]
+#[cfg(all(not(feature = "usb"), not(target_os = "windows")))]
 pub fn list_connected_epson_usb() -> Result<Vec<ConnectedEpsonDevice>, ScanError> {
     Ok(Vec::new())
 }
@@ -693,17 +901,348 @@ impl Drop for InterpreterBundle {
     }
 }
 
-/// Non-macOS stub so the crate compiles cross-platform.
-#[cfg(not(target_os = "macos"))]
+/// Verified Win64 ABI for Epson `Esxuin*.dll` (e.g. `EsxuinDD.dll` for V370 Photo).
+///
+/// Verified from `EsxuinDD.dll` and `esxw2ud.dll` disassembly:
+/// - `INTInit(read_fn, write_fn) -> i32` (2 args, NO `ctx` pointer; non-zero = success)
+/// - `read_fn(buf, len) -> i32` (non-zero = success)
+/// - `write_fn(buf, len) -> i32` (non-zero = success)
+/// - `INTRead(buf, len) -> i32` (non-zero = success)
+/// - `INTWrite(buf, len) -> i32` (non-zero = success)
+/// - `INTClose()` (void)
+/// - `INTGetInterpreterError() -> i32` (optional)
+#[cfg(target_os = "windows")]
+pub type WinUsbReadFn = unsafe extern "system" fn(buf: *mut u8, len: u32) -> i32;
+#[cfg(target_os = "windows")]
+pub type WinUsbWriteFn = unsafe extern "system" fn(buf: *const u8, len: u32) -> i32;
+#[cfg(target_os = "windows")]
+pub type WinIntInitFn =
+    unsafe extern "system" fn(read_fn: WinUsbReadFn, write_fn: WinUsbWriteFn) -> i32;
+#[cfg(target_os = "windows")]
+pub type WinIntCloseFn = unsafe extern "system" fn();
+#[cfg(target_os = "windows")]
+pub type WinIntReadFn = unsafe extern "system" fn(buf: *mut u8, len: u32) -> i32;
+#[cfg(target_os = "windows")]
+pub type WinIntWriteFn = unsafe extern "system" fn(buf: *const u8, len: u32) -> i32;
+#[cfg(target_os = "windows")]
+pub type WinIntGetInterpreterErrorFn = unsafe extern "system" fn() -> i32;
+
+/// Loaded native Windows `Esxuin*.dll` interpreter module via `LoadLibraryW`.
+#[cfg(target_os = "windows")]
+pub struct InterpreterBundle {
+    module: isize,
+    pub path: PathBuf,
+    pub int_init: WinIntInitFn,
+    pub int_close: WinIntCloseFn,
+    pub int_read: WinIntReadFn,
+    pub int_write: WinIntWriteFn,
+    pub int_get_interpreter_error: Option<WinIntGetInterpreterErrorFn>,
+}
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for InterpreterBundle {}
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryW(lp_lib_file_name: *const u16) -> isize;
+    fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *mut c_void;
+    fn FreeLibrary(h_lib_module: isize) -> i32;
+    fn GetLastError() -> u32;
+}
+
+#[cfg(target_os = "windows")]
+impl InterpreterBundle {
+    pub fn load(path: &Path) -> Result<Self, ScanError> {
+        use std::os::windows::ffi::OsStrExt;
+
+        if !path.is_file() {
+            return Err(ScanError::Interpreter(format!(
+                "interpreter DLL does not exist: {}",
+                path.display()
+            )));
+        }
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let module = LoadLibraryW(wide.as_ptr());
+            if module == 0 {
+                return Err(ScanError::Interpreter(format!(
+                    "LoadLibraryW failed for {} (win32 err {})",
+                    path.display(),
+                    GetLastError()
+                )));
+            }
+
+            let resolve = |sym: &[u8]| -> Result<*mut c_void, ScanError> {
+                let ptr = GetProcAddress(module, sym.as_ptr());
+                if ptr.is_null() {
+                    let name = std::str::from_utf8(&sym[..sym.len() - 1]).unwrap_or("?");
+                    return Err(ScanError::Interpreter(format!(
+                        "symbol not found in {}: {name}",
+                        path.display()
+                    )));
+                }
+                Ok(ptr)
+            };
+
+            let int_init = match resolve(b"INTInit\0") {
+                Ok(p) => std::mem::transmute::<*mut c_void, WinIntInitFn>(p),
+                Err(e) => {
+                    FreeLibrary(module);
+                    return Err(e);
+                }
+            };
+            let int_close = match resolve(b"INTClose\0") {
+                Ok(p) => std::mem::transmute::<*mut c_void, WinIntCloseFn>(p),
+                Err(e) => {
+                    FreeLibrary(module);
+                    return Err(e);
+                }
+            };
+            let int_read = match resolve(b"INTRead\0") {
+                Ok(p) => std::mem::transmute::<*mut c_void, WinIntReadFn>(p),
+                Err(e) => {
+                    FreeLibrary(module);
+                    return Err(e);
+                }
+            };
+            let int_write = match resolve(b"INTWrite\0") {
+                Ok(p) => std::mem::transmute::<*mut c_void, WinIntWriteFn>(p),
+                Err(e) => {
+                    FreeLibrary(module);
+                    return Err(e);
+                }
+            };
+            let err_ptr = GetProcAddress(module, b"INTGetInterpreterError\0".as_ptr());
+            let int_get_interpreter_error = if err_ptr.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, WinIntGetInterpreterErrorFn>(err_ptr))
+            };
+
+            Ok(Self {
+                module,
+                path: path.to_path_buf(),
+                int_init,
+                int_close,
+                int_read,
+                int_write,
+                int_get_interpreter_error,
+            })
+        }
+    }
+
+    pub fn probe(path: &Path) -> BundleProbeResult {
+        match Self::load(path) {
+            Ok(_) => BundleProbeResult {
+                bundle_path: path.to_path_buf(),
+                loaded: true,
+                symbols_ok: true,
+                missing_symbols: Vec::new(),
+            },
+            Err(e) => BundleProbeResult {
+                bundle_path: path.to_path_buf(),
+                loaded: false,
+                symbols_ok: false,
+                missing_symbols: vec![e.to_string()],
+            },
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for InterpreterBundle {
+    fn drop(&mut self) {
+        if self.module != 0 {
+            unsafe {
+                FreeLibrary(self.module);
+            }
+            self.module = 0;
+        }
+    }
+}
+
+/// Active `UsbScanTransport` handle used by `Esxuin*.dll` 2-arg callbacks (safe for concurrent
+/// calls from `EsxuinDD.dll`'s streaming worker thread because `UsbScanTransport` is `Sync`).
+#[cfg(target_os = "windows")]
+static ACTIVE_USBSCAN_TRANSPORT: std::sync::Mutex<
+    Option<std::sync::Arc<crate::scanner::windows_usbscan::UsbScanTransport>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn win_usb_read_cb(buf: *mut u8, len: u32) -> i32 {
+    if buf.is_null() {
+        return 0;
+    }
+    let transport = match ACTIVE_USBSCAN_TRANSPORT.lock() {
+        Ok(g) => g.clone(),
+        Err(_) => return 0,
+    };
+    let Some(transport) = transport else {
+        return 0;
+    };
+    let slice = std::slice::from_raw_parts_mut(buf, len as usize);
+    if transport.read_exact(slice).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn win_usb_write_cb(buf: *const u8, len: u32) -> i32 {
+    if buf.is_null() {
+        return 0;
+    }
+    let transport = match ACTIVE_USBSCAN_TRANSPORT.lock() {
+        Ok(g) => g.clone(),
+        Err(_) => return 0,
+    };
+    let Some(transport) = transport else {
+        return 0;
+    };
+    let slice = std::slice::from_raw_parts(buf, len as usize);
+    if transport.write_all(slice).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+/// `EsciChannel` adapter forwarding `INTWrite` / `INTRead` through a loaded Windows `Esxuin*.dll`
+/// backed by stock `usbscan.sys`.
+#[cfg(target_os = "windows")]
+pub struct InterpreterChannel {
+    bundle: InterpreterBundle,
+    _transport: std::sync::Arc<crate::scanner::windows_usbscan::UsbScanTransport>,
+    _guard: InterpreterGuard,
+    scratch: Vec<u8>,
+    closed: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl InterpreterChannel {
+    pub fn open(
+        dll_path: &Path,
+        firmware_path: Option<&Path>,
+        vendor_id: u16,
+        product_id: u16,
+    ) -> Result<Self, ScanError> {
+        let guard = InterpreterGuard::acquire()?;
+        let bundle = InterpreterBundle::load(dll_path)?;
+        let transport = std::sync::Arc::new(crate::scanner::windows_usbscan::UsbScanTransport::open(
+            vendor_id, product_id,
+        )?);
+        if let Some(fw) = firmware_path {
+            transport.ensure_firmware_loaded(fw)?;
+        }
+        if let Ok(mut slot) = ACTIVE_USBSCAN_TRANSPORT.lock() {
+            *slot = Some(std::sync::Arc::clone(&transport));
+        }
+        let ok = unsafe { (bundle.int_init)(win_usb_read_cb, win_usb_write_cb) };
+        if ok == 0 {
+            let int_err = bundle
+                .int_get_interpreter_error
+                .map(|f| unsafe { f() })
+                .unwrap_or(0);
+            if let Ok(mut slot) = ACTIVE_USBSCAN_TRANSPORT.lock() {
+                *slot = None;
+            }
+            return Err(ScanError::Interpreter(format!(
+                "INTInit failed (int_err={int_err})"
+            )));
+        }
+        Ok(Self {
+            bundle,
+            _transport: transport,
+            _guard: guard,
+            scratch: Vec::with_capacity(65_536 + 64),
+            closed: false,
+        })
+    }
+
+    pub fn close_interpreter(&mut self) {
+        if !self.closed {
+            unsafe { (self.bundle.int_close)() };
+            if let Ok(mut slot) = ACTIVE_USBSCAN_TRANSPORT.lock() {
+                *slot = None;
+            }
+            self.closed = true;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl EsciChannel for InterpreterChannel {
+    fn write(&mut self, data: &[u8]) -> Result<(), ScanError> {
+        if self.closed {
+            return Err(ScanError::Interpreter("interpreter already closed".into()));
+        }
+        let ok = unsafe { (self.bundle.int_write)(data.as_ptr(), data.len() as u32) };
+        if ok == 0 {
+            let int_err = self
+                .bundle
+                .int_get_interpreter_error
+                .map(|f| unsafe { f() })
+                .unwrap_or(0);
+            return Err(ScanError::Interpreter(format!(
+                "INTWrite failed ({} bytes, int_err={int_err})",
+                data.len()
+            )));
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<(), ScanError> {
+        if self.closed {
+            return Err(ScanError::Interpreter("interpreter already closed".into()));
+        }
+        // Guard against EsxuinDD.dll writing a NUL byte at `buf[len]` (1 byte past the buffer)
+        // or writing a full 64 KiB block on a shorter final block.
+        let needed = buf.len().max(65_536) + 64;
+        if self.scratch.len() < needed {
+            self.scratch.resize(needed, 0);
+        }
+        let ok = unsafe { (self.bundle.int_read)(self.scratch.as_mut_ptr(), buf.len() as u32) };
+        if ok == 0 {
+            let int_err = self
+                .bundle
+                .int_get_interpreter_error
+                .map(|f| unsafe { f() })
+                .unwrap_or(0);
+            return Err(ScanError::Interpreter(format!(
+                "INTRead failed ({} bytes, int_err={int_err})",
+                buf.len()
+            )));
+        }
+        buf.copy_from_slice(&self.scratch[..buf.len()]);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for InterpreterChannel {
+    fn drop(&mut self) {
+        self.close_interpreter();
+    }
+}
+
+/// Non-macOS / non-Windows stub so the crate compiles cross-platform.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub struct InterpreterBundle {
     pub path: PathBuf,
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 impl InterpreterBundle {
     pub fn load(path: &Path) -> Result<Self, ScanError> {
         Err(ScanError::Interpreter(format!(
-            "macOS CFBundle loader unavailable on this platform: {}",
+            "Epson interpreter loader unavailable on this platform: {}",
             path.display()
         )))
     }
@@ -713,7 +1252,7 @@ impl InterpreterBundle {
             bundle_path: path.to_path_buf(),
             loaded: false,
             symbols_ok: false,
-            missing_symbols: vec!["macOS CFBundle loader unavailable".into()],
+            missing_symbols: vec!["Epson interpreter loader unavailable".into()],
         }
     }
 }
@@ -1078,16 +1617,45 @@ impl Drop for InterpreterChannel {
     }
 }
 
-/// Native direct Epson flatbed scanner backed by `Interpreter *.bundle` + `EsciSession`.
-#[cfg(all(feature = "usb", target_os = "macos"))]
+/// Transform a scan rectangle by 180° inside a flatbed of size `(bed_w, bed_h)`.
+pub(crate) fn rotate_rect_180_mm(
+    rect: crate::scanner::ScanRectMm,
+    bed_w: f64,
+    bed_h: f64,
+) -> crate::scanner::ScanRectMm {
+    let x1 = (rect.x_mm + rect.width_mm).clamp(0.0, bed_w);
+    let y1 = (rect.y_mm + rect.height_mm).clamp(0.0, bed_h);
+    let x0 = (bed_w - x1).clamp(0.0, bed_w);
+    let y0 = (bed_h - y1).clamp(0.0, bed_h);
+    crate::scanner::ScanRectMm {
+        x_mm: x0,
+        y_mm: y0,
+        width_mm: rect.width_mm.min(bed_w - x0).max(0.0),
+        height_mm: rect.height_mm.min(bed_h - y0).max(0.0),
+    }
+}
+
+/// Rotate a scanned strip image 180° in-place and update `origin_mm` to the exact rotated
+/// coordinate frame on a flatbed of size `(bed_w, bed_h)`.
+pub(crate) fn rotate_scan_image_180_in_bed(img: &mut ScanImage, bed_w: f64, bed_h: f64) {
+    let hw_x1 = img.origin_mm.0 + img.width_mm();
+    let hw_y1 = img.origin_mm.1 + img.height_mm();
+    img.rotate_180_in_place();
+    img.origin_mm = ((bed_w - hw_x1).max(0.0), (bed_h - hw_y1).max(0.0));
+}
+
+/// Native direct Epson flatbed scanner backed by `Interpreter *.bundle` (macOS)
+/// or `Esxuin*.dll` over `usbscan.sys` (Windows) + `EsciSession`.
+#[cfg(any(all(feature = "usb", target_os = "macos"), target_os = "windows"))]
 pub struct EpsonInterpreterScanner {
     caps: ScannerCapabilities,
     identity: EsciIdentity,
     icc_bytes: Option<Vec<u8>>,
+    rotate_bed_180: bool,
     session: EsciSession<InterpreterChannel>,
 }
 
-#[cfg(all(feature = "usb", target_os = "macos"))]
+#[cfg(any(all(feature = "usb", target_os = "macos"), target_os = "windows"))]
 impl EpsonInterpreterScanner {
     pub fn open_model(model_id: &str) -> Result<Self, ScanError> {
         let spec = KNOWN_EPSON_MODELS.iter().find(|s| s.model_id == model_id);
@@ -1098,9 +1666,9 @@ impl EpsonInterpreterScanner {
             .ok_or_else(|| {
                 let hint = spec
                     .map(|s| s.bundle_name)
-                    .unwrap_or("Interpreter *.bundle");
+                    .unwrap_or("Interpreter *.bundle / Esxuin*.dll");
                 ScanError::NoScanner(format!(
-                    "interpreter bundle for {model_id} ({hint}) not found under {}",
+                    "interpreter module for {model_id} ({hint}) not found under {}",
                     models_root_dir().display()
                 ))
             })?;
@@ -1123,14 +1691,22 @@ impl EpsonInterpreterScanner {
             .map(|s| s.supported_dpis.to_vec())
             .unwrap_or_else(|| vec![75, 100, 150, 300, 600, 1200, 2400]);
 
+        #[cfg(target_os = "macos")]
         let channel =
             InterpreterChannel::open(&discovered.bundle_path, EPSON_VENDOR_ID, product_id)?;
+        #[cfg(target_os = "windows")]
+        let channel = InterpreterChannel::open(
+            &discovered.bundle_path,
+            discovered.firmware_path.as_deref(),
+            EPSON_VENDOR_ID,
+            product_id,
+        )?;
         let mut session = EsciSession::new(channel);
         session.reset()?;
         let identity = session.identify().unwrap_or_else(|_| EsciIdentity {
-            optical_dpi: 6400,
-            max_x_px: 54400,
-            max_y_px: 74880,
+            optical_dpi: 4800,
+            max_x_px: 40800,
+            max_y_px: 56160,
             bed_width_mm,
             bed_height_mm,
             extended_commands: true,
@@ -1154,16 +1730,24 @@ impl EpsonInterpreterScanner {
             icc_profile_path: discovered.icc_path,
         };
 
+        let default_rotate_180 = spec.map(|s| s.rotate_bed_180).unwrap_or(false);
+        let rotate_bed_180 = match std::env::var("INSTANT_SCAN_ROTATE_BED_180") {
+            Ok(v) if v.trim() == "1" || v.trim().eq_ignore_ascii_case("true") => true,
+            Ok(v) if v.trim() == "0" || v.trim().eq_ignore_ascii_case("false") => false,
+            _ => default_rotate_180,
+        };
+
         Ok(Self {
             caps,
             identity,
             icc_bytes,
+            rotate_bed_180,
             session,
         })
     }
 }
 
-#[cfg(all(feature = "usb", target_os = "macos"))]
+#[cfg(any(all(feature = "usb", target_os = "macos"), target_os = "windows"))]
 impl FlatbedScanner for EpsonInterpreterScanner {
     fn capabilities(&self) -> ScannerCapabilities {
         self.caps.clone()
@@ -1205,6 +1789,9 @@ impl FlatbedScanner for EpsonInterpreterScanner {
         let mut img = self
             .session
             .scan_reflective_with_progress(&req, &self.identity, cancel, on_progress)?;
+        if self.rotate_bed_180 {
+            rotate_scan_image_180_in_bed(&mut img, self.caps.bed_width_mm, self.caps.bed_height_mm);
+        }
         img.icc_profile = self.icc_bytes.clone();
         Ok(img)
     }
@@ -1223,9 +1810,29 @@ impl FlatbedScanner for EpsonInterpreterScanner {
         cancel: &AtomicBool,
         on_progress: &mut dyn FnMut(f32),
     ) -> Result<ScanImage, ScanError> {
+        let hw_req = if self.rotate_bed_180 {
+            let clamped = req
+                .rect_mm
+                .clamp_to_bed(self.caps.bed_width_mm, self.caps.bed_height_mm)?;
+            ScanRequest {
+                rect_mm: rotate_rect_180_mm(
+                    clamped,
+                    self.caps.bed_width_mm,
+                    self.caps.bed_height_mm,
+                ),
+                dpi: req.dpi,
+                bit_depth: req.bit_depth,
+                preview: req.preview,
+            }
+        } else {
+            req.clone()
+        };
         let mut img = self
             .session
-            .scan_reflective_with_progress(req, &self.identity, cancel, on_progress)?;
+            .scan_reflective_with_progress(&hw_req, &self.identity, cancel, on_progress)?;
+        if self.rotate_bed_180 {
+            rotate_scan_image_180_in_bed(&mut img, self.caps.bed_width_mm, self.caps.bed_height_mm);
+        }
         img.icc_profile = self.icc_bytes.clone();
         Ok(img)
     }
@@ -1236,20 +1843,20 @@ impl FlatbedScanner for EpsonInterpreterScanner {
     }
 }
 
-/// Placeholder for non-macOS compilation.
-#[cfg(not(all(feature = "usb", target_os = "macos")))]
+/// Placeholder for unsupported platform compilation.
+#[cfg(not(any(all(feature = "usb", target_os = "macos"), target_os = "windows")))]
 pub struct EpsonInterpreterScanner;
 
-#[cfg(not(all(feature = "usb", target_os = "macos")))]
+#[cfg(not(any(all(feature = "usb", target_os = "macos"), target_os = "windows")))]
 impl EpsonInterpreterScanner {
     pub fn open_model(_model_id: &str) -> Result<Self, ScanError> {
         Err(ScanError::NoScanner(
-            "Direct Epson interpreter backend requires macOS with usb feature enabled".into(),
+            "Direct Epson interpreter backend requires macOS (with usb feature) or Windows".into(),
         ))
     }
 }
 
-#[cfg(not(all(feature = "usb", target_os = "macos")))]
+#[cfg(not(any(all(feature = "usb", target_os = "macos"), target_os = "windows")))]
 impl FlatbedScanner for EpsonInterpreterScanner {
     fn capabilities(&self) -> ScannerCapabilities {
         unreachable!()
@@ -1262,5 +1869,59 @@ impl FlatbedScanner for EpsonInterpreterScanner {
     }
     fn close(&mut self) -> Result<(), ScanError> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scanner::ScanRectMm;
+
+    #[test]
+    fn rotate_180_bed_transforms_subregion_and_pixels_bijectively() {
+        let bed_w = 215.9;
+        let bed_h = 297.18;
+        let dpi = 100.0;
+        let ppm = dpi / crate::image_buf::MM_PER_INCH;
+
+        // Requested strip in user-facing bed coordinates.
+        let user_rect = ScanRectMm {
+            x_mm: 20.0,
+            y_mm: 35.0,
+            width_mm: 80.0,
+            height_mm: 100.0,
+        };
+        let hw_rect = rotate_rect_180_mm(user_rect, bed_w, bed_h);
+        assert!((hw_rect.x_mm - (bed_w - 100.0)).abs() < 1e-6);
+        assert!((hw_rect.y_mm - (bed_h - 135.0)).abs() < 1e-6);
+
+        // Simulate hardware quantization of origin & pixel dimensions.
+        let x_px = (hw_rect.x_mm * ppm).round() as u32;
+        let y_px = (hw_rect.y_mm * ppm).round() as u32;
+        let w_px = (hw_rect.width_mm * ppm).round() as u32;
+        let h_px = (hw_rect.height_mm * ppm).round() as u32;
+        let hw_origin = (x_px as f64 / ppm, y_px as f64 / ppm);
+
+        // Encode a unique marker pixel at a known user-space coordinate (ux, uy).
+        let target_ux = 42.5;
+        let target_uy = 77.2;
+        let target_hx = bed_w - target_ux;
+        let target_hy = bed_h - target_uy;
+
+        let mut data = vec![10u8; (w_px * h_px * 3) as usize];
+        let hpx = ((target_hx - hw_origin.0) * ppm).floor() as u32;
+        let hpy = ((target_hy - hw_origin.1) * ppm).floor() as u32;
+        let idx = ((hpy * w_px + hpx) * 3) as usize;
+        data[idx] = 240;
+        data[idx + 1] = 120;
+        data[idx + 2] = 60;
+
+        let mut img = ScanImage::new_rgb8(w_px, h_px, dpi, hw_origin, data);
+        rotate_scan_image_180_in_bed(&mut img, bed_w, bed_h);
+
+        // Verify the marker pixel now appears at exact user coordinate (target_ux, target_uy).
+        let (upx, upy) = img.mm_to_px(target_ux, target_uy);
+        let p = img.pixel_rgb_f32(upx.floor() as i32, upy.floor() as i32);
+        assert_eq!(p, [240.0, 120.0, 60.0]);
     }
 }

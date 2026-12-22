@@ -6,11 +6,61 @@
   }
 
   const FORMAT_DIMS = {
-    polaroid_600: { w: 88.9, h: 107.95, short: "Polaroid 600" },
-    polaroid_go: { w: 53.9, h: 66.6, short: "Polaroid Go" },
-    instax_mini: { w: 54.0, h: 86.0, short: "Instax Mini" },
-    instax_square: { w: 72.0, h: 86.0, short: "Instax Square" },
-    instax_wide: { w: 108.0, h: 86.0, short: "Instax Wide" },
+    polaroid_600: {
+      w: 88.9,
+      h: 107.95,
+      innerW: 79.0,
+      innerH: 79.0,
+      top: 5.5,
+      side: 4.95,
+      bottom: 23.45,
+      hasRound: true,
+      short: "Polaroid 600",
+    },
+    polaroid_go: {
+      w: 53.9,
+      h: 66.6,
+      innerW: 46.0,
+      innerH: 47.0,
+      top: 3.8,
+      side: 3.95,
+      bottom: 15.8,
+      hasRound: false,
+      short: "Polaroid Go",
+    },
+    instax_mini: {
+      w: 54.0,
+      h: 86.0,
+      innerW: 46.0,
+      innerH: 62.0,
+      top: 6.0,
+      side: 4.0,
+      bottom: 18.0,
+      hasRound: false,
+      short: "Instax Mini",
+    },
+    instax_square: {
+      w: 72.0,
+      h: 86.0,
+      innerW: 62.0,
+      innerH: 62.0,
+      top: 7.0,
+      side: 5.0,
+      bottom: 17.0,
+      hasRound: false,
+      short: "Instax Square",
+    },
+    instax_wide: {
+      w: 108.0,
+      h: 86.0,
+      innerW: 99.0,
+      innerH: 62.0,
+      top: 6.5,
+      side: 4.5,
+      bottom: 17.5,
+      hasRound: false,
+      short: "Instax Wide",
+    },
     custom: { w: 80.0, h: 100.0, short: "Custom" },
   };
 
@@ -33,6 +83,7 @@
     frames: [],
     selectedId: null,
     rawBedOpen: false,
+    showInnerGuides: true,
     activeTab: "frames",
     gallerySize: "large",
     previewUrls: new Map(),
@@ -95,6 +146,8 @@
     tabFramesCount: document.getElementById("tab-frames-count"),
     tabSaved: document.getElementById("tab-saved"),
     tabSavedCount: document.getElementById("tab-saved-count"),
+    btnToggleInnerGuides: document.getElementById("btn-toggle-inner-guides"),
+    btnBedGuides: document.getElementById("btn-bed-guides"),
     gallerySize: document.getElementById("gallery-size"),
     btnGalleryRedetect: document.getElementById("btn-gallery-redetect"),
     galleryEmpty: document.getElementById("gallery-empty"),
@@ -182,7 +235,9 @@
     lightboxDialog: document.getElementById("lightbox-dialog"),
     lightboxTitle: document.getElementById("lightbox-title"),
     lightboxSubtitle: document.getElementById("lightbox-subtitle"),
+    lightboxPreviewStage: document.getElementById("lightbox-preview-stage"),
     lightboxImg: document.getElementById("lightbox-img"),
+    btnLbGuides: document.getElementById("btn-lb-guides"),
     btnLbRotCcw: document.getElementById("btn-lb-rot-ccw"),
     btnLbRotCw: document.getElementById("btn-lb-rot-cw"),
     btnLbRot180: document.getElementById("btn-lb-rot-180"),
@@ -771,6 +826,167 @@
     ];
   }
 
+  function frameInnerLocalBounds(frame) {
+    const spec = FORMAT_DIMS[frame.format];
+    if (!spec || spec.top == null) return null;
+    const hw = frame.width_mm / 2;
+    const hh = frame.height_mm / 2;
+    const sx = frame.width_mm / spec.w;
+    const sy = frame.height_mm / spec.h;
+    const inset = state.reframe.enabled ? (Number(state.reframe.inner_inset_mm) || 0) : 0;
+    const x0 = -hw + spec.side * sx + inset;
+    const x1 = hw - spec.side * sx - inset;
+    const y0 = -hh + spec.top * sy + inset;
+    const y1 = hh - spec.bottom * sy - inset;
+    if (x1 - x0 < 4 || y1 - y0 < 4) return null;
+    return { x0, y0, x1, y1, hasRound: Boolean(spec.hasRound) };
+  }
+
+  function computeUprightGuideGeometry(frame) {
+    if (!frame) return null;
+    const spec = FORMAT_DIMS[frame.format];
+    if (!spec || spec.top == null) return null;
+
+    let unrotW;
+    let unrotH;
+    let ix0;
+    let iy0;
+    let ix1;
+    let iy1;
+    if (state.reframe.enabled) {
+      unrotW = spec.w;
+      unrotH = spec.h;
+      ix0 = spec.side;
+      iy0 = spec.top;
+      ix1 = spec.w - spec.side;
+      iy1 = spec.h - spec.bottom;
+    } else {
+      const trim = Number(frame.trim_mm) || 0;
+      unrotW = Math.max(5.0, frame.width_mm - 2.0 * trim);
+      unrotH = Math.max(5.0, frame.height_mm - 2.0 * trim);
+      const sx = frame.width_mm / spec.w;
+      const sy = frame.height_mm / spec.h;
+      ix0 = spec.side * sx - trim;
+      iy0 = spec.top * sy - trim;
+      ix1 = frame.width_mm - spec.side * sx - trim;
+      iy1 = frame.height_mm - spec.bottom * sy - trim;
+    }
+    if (ix1 - ix0 < 4 || iy1 - iy0 < 4) return null;
+
+    const outDeg = normCardinalDeg(frame.output_rotation_deg || 0);
+    let viewW = unrotW;
+    let viewH = unrotH;
+    let x0 = ix0;
+    let y0 = iy0;
+    let x1 = ix1;
+    let y1 = iy1;
+    if (outDeg === 90) {
+      viewW = unrotH;
+      viewH = unrotW;
+      x0 = unrotH - iy1;
+      y0 = ix0;
+      x1 = unrotH - iy0;
+      y1 = ix1;
+    } else if (outDeg === -90) {
+      viewW = unrotH;
+      viewH = unrotW;
+      x0 = iy0;
+      y0 = unrotW - ix1;
+      x1 = iy1;
+      y1 = unrotW - ix0;
+    } else if (outDeg === 180) {
+      x0 = unrotW - ix1;
+      y0 = unrotH - iy1;
+      x1 = unrotW - ix0;
+      y1 = unrotH - iy0;
+    }
+
+    return {
+      viewW,
+      viewH,
+      x0,
+      y0,
+      x1,
+      y1,
+      hasRound: Boolean(spec.hasRound),
+    };
+  }
+
+  function buildInnerGuideSvg(frame) {
+    if (!state.showInnerGuides || !frame) return null;
+    const g = computeUprightGuideGeometry(frame);
+    if (!g) return null;
+
+    const w = g.x1 - g.x0;
+    const h = g.y1 - g.y0;
+    const cx = (g.x0 + g.x1) * 0.5;
+    const cy = (g.y0 + g.y1) * 0.5;
+    const svg = svgEl("svg", {
+      class: "inner-guide-svg",
+      viewBox: `0 0 ${g.viewW.toFixed(3)} ${g.viewH.toFixed(3)}`,
+      preserveAspectRatio: "none",
+      "aria-hidden": "true",
+    });
+
+    const rectAttrs = {
+      x: g.x0.toFixed(3),
+      y: g.y0.toFixed(3),
+      width: w.toFixed(3),
+      height: h.toFixed(3),
+    };
+    svg.appendChild(svgEl("rect", { ...rectAttrs, class: "guide-halo" }));
+    svg.appendChild(svgEl("rect", { ...rectAttrs, class: "guide-inner-rect" }));
+
+    if (g.hasRound) {
+      const ellAttrs = {
+        cx: cx.toFixed(3),
+        cy: cy.toFixed(3),
+        rx: (w * 0.5).toFixed(3),
+        ry: (h * 0.5).toFixed(3),
+      };
+      svg.appendChild(svgEl("ellipse", { ...ellAttrs, class: "guide-halo" }));
+      svg.appendChild(svgEl("ellipse", { ...ellAttrs, class: "guide-inner-circle" }));
+    }
+
+    const tick = Math.min(4.2, Math.min(w, h) * 0.08);
+    const x0 = g.x0.toFixed(3);
+    const y0 = g.y0.toFixed(3);
+    const x1 = g.x1.toFixed(3);
+    const y1 = g.y1.toFixed(3);
+    const cornerPath = [
+      `M${x0},${(g.y0 + tick).toFixed(3)} L${x0},${y0} L${(g.x0 + tick).toFixed(3)},${y0}`,
+      `M${(g.x1 - tick).toFixed(3)},${y0} L${x1},${y0} L${x1},${(g.y0 + tick).toFixed(3)}`,
+      `M${x1},${(g.y1 - tick).toFixed(3)} L${x1},${y1} L${(g.x1 - tick).toFixed(3)},${y1}`,
+      `M${(g.x0 + tick).toFixed(3)},${y1} L${x0},${y1} L${x0},${(g.y1 - tick).toFixed(3)}`,
+    ].join(" ");
+    svg.appendChild(svgEl("path", { d: cornerPath, class: "guide-corner" }));
+
+    const cross = 2.0;
+    const crossPath = `M${(cx - cross).toFixed(3)},${cy.toFixed(3)} L${(cx + cross).toFixed(3)},${cy.toFixed(3)} M${cx.toFixed(3)},${(cy - cross).toFixed(3)} L${cx.toFixed(3)},${(cy + cross).toFixed(3)}`;
+    svg.appendChild(svgEl("path", { d: crossPath, class: "guide-halo" }));
+    svg.appendChild(svgEl("path", { d: crossPath, class: "guide-crosshair" }));
+
+    return svg;
+  }
+
+  function syncGuideToggleButtons() {
+    for (const btn of [el.btnToggleInnerGuides, el.btnBedGuides, el.btnLbGuides]) {
+      if (!btn) continue;
+      btn.classList.toggle("is-active", state.showInnerGuides);
+      btn.setAttribute("aria-pressed", String(state.showInnerGuides));
+    }
+  }
+
+  function setShowInnerGuides(show) {
+    state.showInnerGuides = Boolean(show);
+    syncGuideToggleButtons();
+    renderOverlay();
+    renderGallery();
+    if (el.lightboxDialog.open) {
+      renderLightbox();
+    }
+  }
+
   function svgEl(tag, attrs = {}) {
     const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
     for (const [k, v] of Object.entries(attrs)) {
@@ -810,6 +1026,43 @@
         y2: corners[2][1].toFixed(2),
       });
       g.appendChild(chin);
+
+      // Inner photo window reference lines (rectangle + round-frame circle for Polaroid 600).
+      if (state.showInnerGuides) {
+        const inner = frameInnerLocalBounds(frame);
+        if (inner) {
+          const ic = [
+            localToBed(frame, inner.x0, inner.y0),
+            localToBed(frame, inner.x1, inner.y0),
+            localToBed(frame, inner.x1, inner.y1),
+            localToBed(frame, inner.x0, inner.y1),
+          ];
+          const iPts = ic.map(([x, y]) => `${x.toFixed(2)},${y.toFixed(2)}`).join(" ");
+          g.appendChild(svgEl("polygon", { class: "bed-inner-poly", points: iPts }));
+
+          const icx = (inner.x0 + inner.x1) * 0.5;
+          const icy = (inner.y0 + inner.y1) * 0.5;
+          if (inner.hasRound) {
+            const [bcx, bcy] = localToBed(frame, icx, icy);
+            g.appendChild(svgEl("ellipse", {
+              class: "bed-inner-circle",
+              cx: "0",
+              cy: "0",
+              rx: ((inner.x1 - inner.x0) * 0.5).toFixed(2),
+              ry: ((inner.y1 - inner.y0) * 0.5).toFixed(2),
+              transform: `translate(${bcx.toFixed(2)} ${bcy.toFixed(2)}) rotate(${frame.rotation_deg.toFixed(2)})`,
+            }));
+          }
+          const cL = localToBed(frame, icx - 2.0, icy);
+          const cR = localToBed(frame, icx + 2.0, icy);
+          const cT = localToBed(frame, icx, icy - 2.0);
+          const cB = localToBed(frame, icx, icy + 2.0);
+          g.appendChild(svgEl("path", {
+            class: "bed-inner-cross",
+            d: `M${cL[0].toFixed(2)},${cL[1].toFixed(2)} L${cR[0].toFixed(2)},${cR[1].toFixed(2)} M${cT[0].toFixed(2)},${cT[1].toFixed(2)} L${cB[0].toFixed(2)},${cB[1].toFixed(2)}`,
+          }));
+        }
+      }
 
       // Upright arrow near center pointing toward frame local -Y (top).
       const aBase = localToBed(frame, 0, 5);
@@ -1083,24 +1336,42 @@
     }, delayMs);
   }
 
+  function syncStageGuideSvg(stageEl, frame) {
+    if (!stageEl) return;
+    const oldSvg = stageEl.querySelector(".inner-guide-svg");
+    if (oldSvg) oldSvg.remove();
+    const guideSvg = buildInnerGuideSvg(frame);
+    if (guideSvg) {
+      stageEl.appendChild(guideSvg);
+    }
+  }
+
   function updateFrameCardImageInPlace(frameId) {
     const card = el.frameGallery.querySelector(`.gallery-card[data-frame-id="${CSS.escape(frameId)}"]`);
     if (!card) return;
+    const frame = state.frames.find((x) => x.id === frameId) || null;
     const saved = state.savedByFrameId.get(frameId);
     const url = saved?.thumb_data_url || state.previewUrls.get(frameId);
     if (!url) return;
     const media = card.querySelector(".gallery-media");
     if (!media) return;
-    let img = media.querySelector("img");
-    if (!img) {
+    let stage = media.querySelector(".preview-stage");
+    if (!stage) {
       const placeholder = media.querySelector(".gallery-placeholder");
       if (placeholder) placeholder.remove();
+      stage = document.createElement("div");
+      stage.className = "preview-stage";
+      media.prepend(stage);
+    }
+    let img = stage.querySelector("img");
+    if (!img) {
       img = document.createElement("img");
       img.alt = card.dataset.label || "Frame preview";
       img.draggable = false;
-      media.prepend(img);
+      stage.prepend(img);
     }
     if (img.src !== url) img.src = url;
+    syncStageGuideSvg(stage, frame);
   }
 
   function formatDuration(sec) {
@@ -1223,6 +1494,7 @@
     const idx = Math.max(0, Math.min(list.length - 1, state.lightbox.index));
     state.lightbox.index = idx;
 
+    if (el.btnLbGuides) el.btnLbGuides.hidden = !isFrames;
     el.btnLbRotCcw.hidden = !isFrames;
     el.btnLbRotCw.hidden = !isFrames;
     el.btnLbRot180.hidden = !isFrames;
@@ -1239,11 +1511,13 @@
         : `${FORMAT_DIMS[f.format]?.short || "Custom"} · ${f.width_mm.toFixed(1)} × ${f.height_mm.toFixed(1)} mm · bed ${f.rotation_deg.toFixed(1)}°${f.output_rotation_deg ? ` · out ${formatCardinalLabel(f.output_rotation_deg)}` : ""}`;
       if (url) el.lightboxImg.src = url;
       else el.lightboxImg.removeAttribute("src");
+      syncStageGuideSvg(el.lightboxPreviewStage, url ? f : null);
     } else {
       const item = list[idx];
       el.lightboxTitle.textContent = item.label;
       el.lightboxSubtitle.textContent = `${item.width} × ${item.height} px · ${Math.round(item.dpi)} DPI · ${item.path.split(/[/\\]/).pop()}`;
       el.lightboxImg.src = item.thumb_data_url;
+      syncStageGuideSvg(el.lightboxPreviewStage, null);
     }
   }
 
@@ -1268,6 +1542,9 @@
     const sizeClass = `size-${state.gallerySize}`;
     el.frameGallery.className = `gallery-grid ${sizeClass}`;
     el.savedGallery.className = `gallery-grid ${sizeClass}`;
+    if (el.btnToggleInnerGuides) {
+      el.btnToggleInnerGuides.hidden = state.activeTab !== "frames";
+    }
 
     if (state.activeTab === "frames") {
       el.savedGallery.hidden = true;
@@ -1307,11 +1584,15 @@
         const media = document.createElement("div");
         media.className = "gallery-media";
         if (url) {
+          const stage = document.createElement("div");
+          stage.className = "preview-stage";
           const img = document.createElement("img");
           img.src = url;
           img.alt = f.label;
           img.draggable = false;
-          media.appendChild(img);
+          stage.appendChild(img);
+          syncStageGuideSvg(stage, f);
+          media.appendChild(stage);
         } else {
           const ph = document.createElement("div");
           ph.className = "gallery-placeholder";
@@ -2023,6 +2304,7 @@
       if (Number.isFinite(v)) {
         f[key] = v;
         renderOverlay();
+        updateFrameCardImageInPlace(f.id);
         schedulePreview(f, 80, true);
         if (key === "height_mm" || key === "width_mm") {
           refreshScanEstimate();
@@ -2291,6 +2573,13 @@
     }
   }
 
+  for (const btn of [el.btnToggleInnerGuides, el.btnBedGuides, el.btnLbGuides]) {
+    if (btn) {
+      btn.addEventListener("click", () => setShowInnerGuides(!state.showInnerGuides));
+    }
+  }
+  syncGuideToggleButtons();
+
   el.btnCancel.addEventListener("click", handleCancelAction);
   document.addEventListener("keydown", (e) => {
     if (el.lightboxDialog.open) {
@@ -2300,6 +2589,9 @@
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
         stepLightbox(1);
+      } else if ((e.key === "g" || e.key === "G") && state.lightbox.mode === "frames") {
+        e.preventDefault();
+        setShowInnerGuides(!state.showInnerGuides);
       }
       return;
     }
@@ -2308,6 +2600,11 @@
     if (!inField && (e.key === "b" || e.key === "B")) {
       e.preventDefault();
       setRawBedOpen(!state.rawBedOpen);
+      return;
+    }
+    if (!inField && (e.key === "g" || e.key === "G")) {
+      e.preventDefault();
+      setShowInnerGuides(!state.showInnerGuides);
       return;
     }
     if (e.key === "Escape" && (state.activeOp !== null || state.autoScanInterval !== null)) {

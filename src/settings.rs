@@ -229,8 +229,8 @@ mod tests {
 
     #[test]
     fn settings_roundtrip_persists_all_fields_and_format_angles() {
-        let path = PathBuf::from(format!(
-            "/tmp/instant_scan_settings_test_{}.json",
+        let path = std::env::temp_dir().join(format!(
+            "instant_scan_settings_test_{}.json",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);

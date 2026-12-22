@@ -250,6 +250,17 @@ pub fn detect_frames(prescan: &ScanImage, opts: &DetectOptions) -> DetectionResu
                 .iter()
                 .map(|&(px, py)| prescan.px_to_mm(px as f64 + 0.5, py as f64 + 0.5))
                 .collect();
+            let mut comp_x0 = f64::INFINITY;
+            let mut comp_y0 = f64::INFINITY;
+            let mut comp_x1 = f64::NEG_INFINITY;
+            let mut comp_y1 = f64::NEG_INFINITY;
+            for &(mx, my) in &pts_mm {
+                comp_x0 = comp_x0.min(mx);
+                comp_y0 = comp_y0.min(my);
+                comp_x1 = comp_x1.max(mx);
+                comp_y1 = comp_y1.max(my);
+            }
+            let comp_aabb = (comp_x0, comp_y0, comp_x1, comp_y1);
             let hull = convex_hull(&pts_mm);
             if hull.len() < 4 {
                 continue;
@@ -265,6 +276,14 @@ pub fn detect_frames(prescan: &ScanImage, opts: &DetectOptions) -> DetectionResu
 
             // Evaluate ALL matching outer format candidates jointly using outer paper edges,
             // border/chin uniformity, and inner developed photo window edges.
+            // Physical instant film cards are rectangular (fill_ratio >= 0.88); penalize circular
+            // inner-window blobs (fill_ratio ≈ π/4 ≈ 0.785) so a round Polaroid inner window never
+            // masquerades as an Instax Square outer card.
+            let non_rect_outer_pen = if fill_ratio < 0.86 {
+                (0.86 - fill_ratio) * 260.0
+            } else {
+                0.0
+            };
             let outer_matches =
                 match_outer_candidates_mm(obb.width_mm, obb.height_mm, opts.size_tolerance);
             for m in outer_matches {
@@ -274,15 +293,31 @@ pub fn detect_frames(prescan: &ScanImage, opts: &DetectOptions) -> DetectionResu
                     obb.angle_deg
                 };
                 for delta in [0.0, 180.0] {
+                    let rot = normalize_angle_deg(base_angle + delta);
+                    let rad = rot.to_radians();
+                    let (sin_a, cos_a) = rad.sin_cos();
+                    let exp_rx =
+                        0.5 * (m.spec.outer_w_mm * cos_a.abs() + m.spec.outer_h_mm * sin_a.abs());
+                    let exp_ry =
+                        0.5 * (m.spec.outer_w_mm * sin_a.abs() + m.spec.outer_h_mm * cos_a.abs());
+                    let (cx, cy) = unclip_center_at_bed_edges(
+                        obb.center_x_mm,
+                        obb.center_y_mm,
+                        comp_aabb,
+                        exp_rx,
+                        exp_ry,
+                        bed_w_mm,
+                        bed_h_mm,
+                    );
                     let cand_frame = DetectedFrame {
                         id: String::new(),
                         label: String::new(),
                         format: m.spec.format,
-                        center_x_mm: obb.center_x_mm,
-                        center_y_mm: obb.center_y_mm,
+                        center_x_mm: cx,
+                        center_y_mm: cy,
                         width_mm: m.spec.outer_w_mm,
                         height_mm: m.spec.outer_h_mm,
-                        rotation_deg: normalize_angle_deg(base_angle + delta),
+                        rotation_deg: rot,
                         output_rotation_deg: 0,
                         trim_mm: 0.0,
                         enabled: true,
@@ -292,7 +327,7 @@ pub fn detect_frames(prescan: &ScanImage, opts: &DetectOptions) -> DetectionResu
                     let (mut score, chin_conf) =
                         score_format_hypothesis(prescan, &cand_frame, &m.spec, bg_rgb, background);
                     let fit_bonus = (1.0 - m.rel_error / (opts.size_tolerance * 1.5)).clamp(0.0, 1.0) * 28.0;
-                    score += fit_bonus + fill_ratio * 10.0;
+                    score += fit_bonus + fill_ratio * 10.0 - non_rect_outer_pen;
 
                     if best_cand.as_ref().map_or(true, |(s, _)| score > *s) {
                         let mut f = cand_frame;
@@ -311,12 +346,33 @@ pub fn detect_frames(prescan: &ScanImage, opts: &DetectOptions) -> DetectionResu
             // of a white-bordered instant print (e.g. a 79x79 Polaroid 600 inner photo looks like
             // a 72x86 Instax Square outer frame!). Compete the best inner-window expansion against
             // any outer candidate using the joint outer + chin + inner scorer.
-            let inner_matches =
+            let mut inner_matches =
                 match_inner_candidates_mm(obb.width_mm, obb.height_mm, opts.size_tolerance);
+            let touches_bed_edge = comp_x0 <= 1.5
+                || comp_y0 <= 1.5
+                || comp_x1 >= bed_w_mm - 1.5
+                || comp_y1 >= bed_h_mm - 1.5;
+            if touches_bed_edge {
+                let max_span = obb.width_mm.max(obb.height_mm);
+                for extra in match_inner_candidates_mm(max_span, max_span, opts.size_tolerance) {
+                    if let Some(existing) = inner_matches
+                        .iter_mut()
+                        .find(|em| em.spec.format == extra.spec.format)
+                    {
+                        if extra.rel_error < existing.rel_error {
+                            *existing = extra;
+                        }
+                    } else {
+                        inner_matches.push(extra);
+                    }
+                }
+            }
             if !inner_matches.is_empty() {
                 if let Some((score, expanded)) = expand_inner_window_to_frame(
                     prescan,
                     &obb,
+                    comp_aabb,
+                    fill_ratio,
                     &inner_matches,
                     bed_w_mm,
                     bed_h_mm,
@@ -389,7 +445,9 @@ pub fn detect_frames(prescan: &ScanImage, opts: &DetectOptions) -> DetectionResu
         frame.id = format!("frame_{:02}", i + 1);
         frame.label = format!("{} #{}", short_format_label(frame.format), i + 1);
         if frame.format != InstantFormat::Custom {
-            crate::rectify::align_frame_to_inner_window(prescan, frame, 4.5, 4.0);
+            if !crate::rectify::align_frame_to_inner_window(prescan, frame, 4.5, 4.0) {
+                crate::rectify::align_frame_to_outer_edges(prescan, frame, 3.5, 4.5);
+            }
         }
     }
 
@@ -458,12 +516,16 @@ pub fn refit_frame_for_format(
     }
 
     if let Some((_, mut winner)) = best {
-        crate::rectify::align_frame_to_inner_window(prescan, &mut winner, 4.5, 4.5);
+        if !crate::rectify::align_frame_to_inner_window(prescan, &mut winner, 4.5, 4.5) {
+            crate::rectify::align_frame_to_outer_edges(prescan, &mut winner, 3.5, 4.5);
+        }
         *frame = winner;
     } else {
         frame.width_mm = spec.outer_w_mm;
         frame.height_mm = spec.outer_h_mm;
-        crate::rectify::align_frame_to_inner_window(prescan, frame, 4.5, 4.5);
+        if !crate::rectify::align_frame_to_inner_window(prescan, frame, 4.5, 4.5) {
+            crate::rectify::align_frame_to_outer_edges(prescan, frame, 3.5, 4.5);
+        }
     }
 }
 
@@ -781,11 +843,41 @@ fn score_format_hypothesis(
     (total, chin_conf)
 }
 
+/// When a segmented component touches a physical scanner glass edge, recover its unclipped center
+/// along the clipped axis by anchoring against the unclipped interior edge.
+fn unclip_center_at_bed_edges(
+    mut cx: f64,
+    mut cy: f64,
+    comp_aabb: (f64, f64, f64, f64),
+    expected_rx: f64,
+    expected_ry: f64,
+    bed_w_mm: f64,
+    bed_h_mm: f64,
+) -> (f64, f64) {
+    let (x0, y0, x1, y1) = comp_aabb;
+    let span_x = x1 - x0;
+    let span_y = y1 - y0;
+    if x1 >= bed_w_mm - 1.5 && x0 > 4.0 && span_x < 2.0 * expected_rx {
+        cx = x0 + expected_rx;
+    } else if x0 <= 1.5 && x1 < bed_w_mm - 4.0 && span_x < 2.0 * expected_rx {
+        cx = x1 - expected_rx;
+    }
+    if y1 >= bed_h_mm - 1.5 && y0 > 4.0 && span_y < 2.0 * expected_ry {
+        cy = y0 + expected_ry;
+    } else if y0 <= 1.5 && y1 < bed_h_mm - 4.0 && span_y < 2.0 * expected_ry {
+        cy = y1 - expected_ry;
+    }
+    (cx, cy)
+}
+
 /// Expand a detected inner photograph window (common on white flatbed lids with white-bordered
 /// prints) to the full outer instant print frame by scoring the candidate chin directions.
+#[allow(clippy::too_many_arguments)]
 fn expand_inner_window_to_frame(
     img: &ScanImage,
     obb: &MinAreaRect,
+    comp_aabb: (f64, f64, f64, f64),
+    fill_ratio: f64,
     inner_matches: &[crate::formats::FormatMatch],
     bed_w_mm: f64,
     bed_h_mm: f64,
@@ -793,6 +885,7 @@ fn expand_inner_window_to_frame(
     background: DetectedBackground,
 ) -> Option<(f64, DetectedFrame)> {
     let mut best: Option<(f64, DetectedFrame)> = None;
+    let unclipped_diam = (comp_aabb.2 - comp_aabb.0).max(comp_aabb.3 - comp_aabb.1);
 
     for m in inner_matches {
         let spec = m.spec;
@@ -801,25 +894,40 @@ fn expand_inner_window_to_frame(
         } else {
             obb.angle_deg
         };
+        let is_square_inner = (spec.inner_w_mm - spec.inner_h_mm).abs() < 2.0;
+        // Circular / round-frame inner windows (e.g. Polaroid 600 Round, fill_ratio ≈ π/4 ≈ 0.785)
+        // have no straight inner sides, so min_area_rect's angle is arbitrary. Sweep full 360° and
+        // refine against the rectangular outer card edges, bevel shadow, and bottom chin.
+        let is_round_inner = is_square_inner && fill_ratio < 0.87;
 
-        // For square inner windows, all 4 directions are valid; for rectangular inner windows,
-        // only the 2 opposite directions along the canonical axis are valid.
-        let offsets: &[f64] = if (spec.inner_w_mm - spec.inner_h_mm).abs() < 2.0 {
-            &[0.0, 90.0, 180.0, 270.0]
-        } else {
-            &[0.0, 180.0]
-        };
-
-        for &delta in offsets {
-            let angle = base_angle + delta;
+        let eval_angle = |angle: f64| -> Option<(f64, DetectedFrame)> {
             let rad = angle.to_radians();
             let (sin_a, cos_a) = rad.sin_cos();
+
+            let (inner_rx, inner_ry) = if is_round_inner {
+                let r = 0.5 * unclipped_diam.clamp(spec.inner_w_mm * 0.90, spec.inner_w_mm);
+                (r, r)
+            } else {
+                (
+                    0.5 * (spec.inner_w_mm * cos_a.abs() + spec.inner_h_mm * sin_a.abs()),
+                    0.5 * (spec.inner_w_mm * sin_a.abs() + spec.inner_h_mm * cos_a.abs()),
+                )
+            };
+            let (icx, icy) = unclip_center_at_bed_edges(
+                obb.center_x_mm,
+                obb.center_y_mm,
+                comp_aabb,
+                inner_rx,
+                inner_ry,
+                bed_w_mm,
+                bed_h_mm,
+            );
 
             // Offset from inner photo center to outer frame center (in local coords).
             // Since bottom border > top border, the outer frame center shifts DOWN (+y) by (bottom - top) / 2.
             let shift_y = (spec.border_bottom_mm - spec.border_top_mm) * 0.5;
-            let cx = obb.center_x_mm - shift_y * sin_a;
-            let cy = obb.center_y_mm + shift_y * cos_a;
+            let cx = icx - shift_y * sin_a;
+            let cy = icy + shift_y * cos_a;
 
             let frame = DetectedFrame {
                 id: String::new(),
@@ -837,21 +945,98 @@ fn expand_inner_window_to_frame(
                 chin_confidence: 0.5,
             };
 
+            // Two horizontal Polaroid 600 cards side-by-side span 2 * 107.95 = 215.9 mm (exact A4/Letter
+            // sensor width), so any gap between columns pushes up to ~10-15 mm of the outer border past
+            // the glass edge. Allow up to 16 mm total outer overhang with a mild preference for in-bounds.
             let (x0, y0, x1, y1) = frame.aabb_mm();
-            if x0 < -2.0 || y0 < -2.0 || x1 > bed_w_mm + 2.0 || y1 > bed_h_mm + 2.0 {
-                continue;
+            let overhang_mm = (-x0).max(0.0)
+                + (-y0).max(0.0)
+                + (x1 - bed_w_mm).max(0.0)
+                + (y1 - bed_h_mm).max(0.0);
+            if overhang_mm > 16.0 {
+                return None;
             }
 
             let (joint, chin_conf) =
                 score_format_hypothesis(img, &frame, &spec, bg_rgb, background);
             let inner_fit_bonus = (1.0 - (m.rel_error / 0.12)).clamp(0.0, 1.0) * 24.0;
-            let total = joint + inner_fit_bonus;
+            let total = joint + inner_fit_bonus - overhang_mm * 0.75;
+            let mut f = frame;
+            f.confidence = ((0.55 + total / 200.0).clamp(0.40, 0.96)) as f32;
+            f.chin_confidence = chin_conf.max(0.25);
+            Some((total, f))
+        };
 
-            if best.as_ref().map_or(true, |(s, _)| total > *s) {
-                let mut f = frame;
-                f.confidence = ((0.55 + total / 200.0).clamp(0.40, 0.96)) as f32;
-                f.chin_confidence = chin_conf.max(0.25);
-                best = Some((total, f));
+        if is_round_inner {
+            let mut coarse: Vec<(f64, f64, DetectedFrame)> = Vec::with_capacity(40);
+            for step in 0..36 {
+                let a = step as f64 * 10.0;
+                if let Some((s, f)) = eval_angle(a) {
+                    coarse.push((s, a, f));
+                }
+            }
+            for delta in [0.0, 90.0, 180.0, 270.0] {
+                let a = base_angle + delta;
+                if let Some((s, f)) = eval_angle(a) {
+                    coarse.push((s, a, f));
+                }
+            }
+            coarse.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            let mut seeds: Vec<f64> = Vec::new();
+            for &(_, a, _) in &coarse {
+                if seeds
+                    .iter()
+                    .all(|&prev| normalize_angle_deg(a - prev).abs() > 15.0)
+                {
+                    seeds.push(a);
+                    if seeds.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+            for (s, _, f) in coarse.into_iter().take(1) {
+                if best.as_ref().map_or(true, |(bs, _)| s > *bs) {
+                    best = Some((s, f));
+                }
+            }
+            for seed in seeds {
+                let mut local_best = seed;
+                let mut local_score = f64::NEG_INFINITY;
+                for d in [-6.0, -4.0, -2.0, 0.0, 2.0, 4.0, 6.0] {
+                    let a = seed + d;
+                    if let Some((s, f)) = eval_angle(a) {
+                        if s > local_score {
+                            local_score = s;
+                            local_best = a;
+                        }
+                        if best.as_ref().map_or(true, |(bs, _)| s > *bs) {
+                            best = Some((s, f));
+                        }
+                    }
+                }
+                for d in [-1.5, -1.0, -0.5, 0.5, 1.0, 1.5] {
+                    let a = local_best + d;
+                    if let Some((s, f)) = eval_angle(a) {
+                        if best.as_ref().map_or(true, |(bs, _)| s > *bs) {
+                            best = Some((s, f));
+                        }
+                    }
+                }
+            }
+        } else {
+            // For square inner windows, all 4 directions are valid; for rectangular inner windows,
+            // only the 2 opposite directions along the canonical axis are valid.
+            let offsets: &[f64] = if is_square_inner {
+                &[0.0, 90.0, 180.0, 270.0]
+            } else {
+                &[0.0, 180.0]
+            };
+            for &delta in offsets {
+                if let Some((total, f)) = eval_angle(base_angle + delta) {
+                    if best.as_ref().map_or(true, |(s, _)| total > *s) {
+                        best = Some((total, f));
+                    }
+                }
             }
         }
     }
@@ -1507,5 +1692,80 @@ mod tests {
         assert_eq!(frame.height_mm, spec.outer_h_mm);
         let aerr = normalize_angle_deg(frame.rotation_deg - true_angle).abs();
         assert!(aerr < 1.0, "expected angle near {true_angle}°, got {:.2}°", frame.rotation_deg);
+    }
+
+    #[test]
+    fn detects_polaroid_600_round_frame_prints_on_white_lid() {
+        let dpi = 75.0;
+        let ppm = dpi / MM_PER_INCH;
+        let w = (215.9 * ppm).round() as u32;
+        let h = (297.2 * ppm).round() as u32;
+        let mut data = vec![241u8; (w * h * 3) as usize];
+
+        let spec = InstantFormat::Polaroid600.spec().unwrap();
+        let hw = spec.outer_w_mm * 0.5;
+        let hh = spec.outer_h_mm * 0.5;
+        let inner_cy = (-hh + spec.border_top_mm + hh - spec.border_bottom_mm) * 0.5;
+        let radius_mm = 38.8;
+
+        let placements = [
+            (56.4f64, 64.1f64, 90.0f64),
+            (171.0, 115.5, 90.0), // right-column card overhanging 215.9 mm glass by ~9 mm
+            (57.4, 182.4, 91.0),
+            (170.8, 218.5, 88.5), // right-column card overhanging 215.9 mm glass by ~9 mm
+        ];
+        for &(cx_mm, cy_mm, angle_deg) in &placements {
+            let rad = angle_deg.to_radians();
+            let (sin_a, cos_a) = rad.sin_cos();
+            for y in 0..h {
+                for x in 0..w {
+                    let bx = (x as f64 + 0.5) / ppm;
+                    let by = (y as f64 + 0.5) / ppm;
+                    let dx = bx - cx_mm;
+                    let dy = by - cy_mm;
+                    let lx = dx * cos_a + dy * sin_a;
+                    let ly = -dx * sin_a + dy * cos_a;
+                    let idx = (y * w + x) as usize * 3;
+                    if lx.abs() <= hw && ly.abs() <= hh {
+                        let r2 = lx * lx + (ly - inner_cy) * (ly - inner_cy);
+                        if r2 <= radius_mm * radius_mm {
+                            data[idx] = 85;
+                            data[idx + 1] = 35;
+                            data[idx + 2] = 40;
+                        } else {
+                            // Subtle paper-white border on white lid
+                            data[idx] = 216;
+                            data[idx + 1] = 220;
+                            data[idx + 2] = 218;
+                        }
+                    } else if lx.abs() <= hw + 1.2 && ly.abs() <= hh + 1.2 {
+                        // Subtle drop-shadow bevel along bottom (+by) and right (+bx) of card
+                        if dy > 0.0 && (lx.abs() - hw).abs().min((ly.abs() - hh).abs()) < 1.0 {
+                            data[idx] = 170;
+                            data[idx + 1] = 170;
+                            data[idx + 2] = 170;
+                        }
+                    }
+                }
+            }
+        }
+
+        let img = ScanImage::new_rgb8(w, h, dpi, (0.0, 0.0), data);
+        let res = detect_frames(&img, &DetectOptions::default());
+        assert_eq!(res.frames.len(), 4, "expected 4 round-frame Polaroids, got {:?}", res.frames);
+        for &(cx_mm, cy_mm, truth_deg) in &placements {
+            let f = res
+                .frames
+                .iter()
+                .find(|f| (f.center_x_mm - cx_mm).hypot(f.center_y_mm - cy_mm) < 8.0)
+                .unwrap_or_else(|| panic!("missing round Polaroid near ({cx_mm},{cy_mm}) in {:?}", res.frames));
+            assert_eq!(f.format, InstantFormat::Polaroid600);
+            let aerr = normalize_angle_deg(f.rotation_deg - truth_deg).abs();
+            assert!(
+                aerr < 3.5,
+                "round-frame angle error {aerr:.2}° (det={:.2}°, truth={truth_deg}°)",
+                f.rotation_deg
+            );
+        }
     }
 }

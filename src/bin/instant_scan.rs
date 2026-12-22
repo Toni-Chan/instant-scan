@@ -10,7 +10,7 @@ use instant_scan_core::{
     open_scanner, plan_fine_scans_for_mode, process_rectified_frame, save_scan_image,
     write_scan_image_to_path, BackendKind, BackgroundMode, BitDepth, ColorAdjustments,
     DetectOptions, ExportFormat, ExportOptions, FlatbedScanner, InstantFormat, RectifyOptions,
-    ReframeOptions, ScanPassMode, ScanRequest,
+    ReframeOptions, ScanPassMode, ScanRectMm, ScanRequest,
 };
 
 struct CliArgs {
@@ -36,6 +36,7 @@ struct CliArgs {
     white_point: f32,
     format_angles: std::collections::HashMap<InstantFormat, i16>,
     reframe: ReframeOptions,
+    sweep_override: Option<bool>,
 }
 
 fn parse_hex_color(raw: &str) -> Result<[u8; 3], String> {
@@ -116,6 +117,7 @@ fn parse_args() -> Result<CliArgs, String> {
         white_point: 255.0,
         format_angles: std::collections::HashMap::new(),
         reframe: ReframeOptions::default(),
+        sweep_override: None,
     };
 
     let mut it = std::env::args().skip(1);
@@ -241,6 +243,8 @@ fn parse_args() -> Result<CliArgs, String> {
             "--reframe-border" => {
                 args.reframe.border_rgb = parse_hex_color(&need_val()?)?;
             }
+            "--single-sweep" => args.sweep_override = Some(true),
+            "--two-pass" => args.sweep_override = Some(false),
             other => return Err(format!("unknown flag: {other}")),
         }
     }
@@ -276,6 +280,8 @@ OPTIONS:
     --saturation <VAL>      Global output saturation, -100..100 (default: 0)
     --pass-mode <MODE>      smart | single | per-frame (default: smart)
     --no-merge-strips       Alias for --pass-mode per-frame
+    --single-sweep          Scan full bed once at --fine-dpi (auto-enabled on hardware <= 300 DPI)
+    --two-pass              Force separate prescan + fine-scan passes even at <= 300 DPI
     --format-angle <F=DEG>  Default output angle per film (0|90|-90|180), repeatable
                             e.g. --format-angle instax_wide=90
     --reframe               Strip scanned borders and reframe in crisp synthetic border
@@ -305,6 +311,201 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let never_cancel = AtomicBool::new(false);
     let is_virtual = caps.backend == BackendKind::VirtualFlatbed;
+    let job_t0 = Instant::now();
+
+    let export_opts = ExportOptions {
+        output_dir: args.out_dir,
+        prefix: args.prefix,
+        format: args.format,
+    };
+    let rectify_opts = RectifyOptions::default();
+    let adjustments = ColorAdjustments {
+        apply_scanner_icc: args.apply_scanner_icc,
+        auto_levels: args.auto_levels,
+        neutralize_white_border: args.neutralize_white_border,
+        black_point: args.black_point,
+        white_point: args.white_point,
+        gamma: args.gamma,
+        curve_points: args.curve_points,
+        saturation: args.saturation,
+    }
+    .clamped();
+
+    // On hardware flatbeds at <= 300 DPI, a separate 100 DPI prescan + full-bed carriage return
+    // (~16s total) takes as long as scanning the entire bed at 300 DPI (~15.5s). Default to a
+    // single full-bed hardware sweep at --fine-dpi and detect frames on an in-memory 100 DPI view.
+    let use_single_sweep = args
+        .sweep_override
+        .unwrap_or(!is_virtual && (args.fine_dpi <= 300 || args.prescan_dpi == 0));
+
+    if use_single_sweep {
+        println!(
+            "Direct scanning full bed at {} DPI ({}-bit, single hardware sweep)...",
+            args.fine_dpi,
+            args.bit_depth.bits()
+        );
+        let sweep_t0 = Instant::now();
+        let mut sweep_started: Option<Instant> = None;
+        let full_scan = scanner.scan_region_with_progress(
+            &ScanRequest {
+                rect_mm: ScanRectMm::full_bed(caps.bed_width_mm, caps.bed_height_mm),
+                dpi: args.fine_dpi,
+                bit_depth: args.bit_depth,
+                preview: false,
+            },
+            &never_cancel,
+            &mut |f| {
+                if f > 0.0 && sweep_started.is_none() {
+                    sweep_started = Some(Instant::now());
+                }
+                let pct = (f * 100.0).round() as u32;
+                if f >= 0.04 {
+                    let s_el = sweep_started
+                        .map(|s| s.elapsed().as_secs_f64())
+                        .unwrap_or_else(|| sweep_t0.elapsed().as_secs_f64());
+                    let eta = s_el * ((1.0 - f) / f) as f64;
+                    print!("\r  Scanning: {pct:3}% (~{eta:.0}s left)   ");
+                } else {
+                    print!("\r  Scanning: calibrating...       ");
+                }
+                let _ = std::io::stdout().flush();
+            },
+        )?;
+        println!(
+            "\r  Hardware scan complete in {:.1}s.          ",
+            sweep_t0.elapsed().as_secs_f64()
+        );
+
+        let detect_dpi = if args.prescan_dpi > 0 {
+            (args.prescan_dpi as f64).min(full_scan.dpi)
+        } else {
+            100.0f64.min(full_scan.dpi)
+        };
+        let mut resampled;
+        let detect_view = if full_scan.dpi > detect_dpi + 10.0 {
+            resampled = full_scan.resample_to_dpi(detect_dpi);
+            if adjustments.apply_scanner_icc {
+                instant_scan_core::apply_scanner_icc_to_srgb(&mut resampled);
+            }
+            &resampled
+        } else if adjustments.apply_scanner_icc && full_scan.icc_profile.is_some() {
+            resampled = full_scan.clone();
+            instant_scan_core::apply_scanner_icc_to_srgb(&mut resampled);
+            &resampled
+        } else {
+            &full_scan
+        };
+
+        let mut det = detect_frames(
+            detect_view,
+            &DetectOptions {
+                background_mode: args.background,
+                ..Default::default()
+            },
+        );
+        for f in &mut det.frames {
+            if let Some(&deg) = args.format_angles.get(&f.format) {
+                f.output_rotation_deg = deg;
+            }
+        }
+        println!(
+            "Detected background: {:?} (RGB {:.0},{:.0},{:.0}) — {} frame(s)",
+            det.background,
+            det.background_rgb[0],
+            det.background_rgb[1],
+            det.background_rgb[2],
+            det.frames.len()
+        );
+        println!(
+            "{:<10} {:<15} {:>14} {:>14} {:>9} {:>6} {:>7} {:>6}",
+            "ID", "Format", "Center (mm)", "Size (mm)", "Rot (deg)", "Out", "Conf", "Chin"
+        );
+        for f in &det.frames {
+            let out_str = if f.output_rotation_deg == 0 {
+                "0°".to_string()
+            } else {
+                format!("{:+}°", f.output_rotation_deg)
+            };
+            println!(
+                "{:<10} {:<15} {:>6.1},{:>6.1} {:>6.1}x{:>6.1} {:>9.2} {:>6} {:>7.2} {:>6.2}",
+                f.id,
+                f.format.id(),
+                f.center_x_mm,
+                f.center_y_mm,
+                f.width_mm,
+                f.height_mm,
+                f.rotation_deg,
+                out_str,
+                f.confidence,
+                f.chin_confidence
+            );
+        }
+
+        if det.frames.is_empty() {
+            scanner.close()?;
+            println!("No instant frames detected.");
+            return Ok(());
+        }
+
+        if !adjustments.is_identity() {
+            println!(
+                "Tone pipeline: icc={}, auto_levels={}, neutralize_border={}, bp={:.0}, wp={:.0}, gamma={:.2}, curve={}, saturation={:+.1}",
+                adjustments.apply_scanner_icc,
+                adjustments.auto_levels,
+                adjustments.neutralize_white_border,
+                adjustments.black_point,
+                adjustments.white_point,
+                adjustments.gamma,
+                args.curve_spec,
+                adjustments.saturation
+            );
+        }
+
+        let proc_t0 = Instant::now();
+        let mut saved_count = 0u32;
+        for frame in &det.frames {
+            let out = process_rectified_frame(
+                &full_scan,
+                frame,
+                &rectify_opts,
+                &adjustments,
+                &args.reframe,
+                &never_cancel,
+            )?;
+            let out_path =
+                save_scan_image(&out.primary, frame.format, &export_opts, saved_count + 1)?;
+            saved_count += 1;
+            println!(
+                "  Saved {} -> {} ({}x{} px, {:.0} DPI)",
+                frame.id,
+                out_path.display(),
+                out.primary.width,
+                out.primary.height,
+                out.primary.dpi
+            );
+            if let Some(inner) = out.inner_content {
+                let inner_path = companion_output_path(&out_path, "inner");
+                write_scan_image_to_path(&inner, &inner_path, args.format)?;
+                saved_count += 1;
+                println!(
+                    "  Saved {} (inner) -> {} ({}x{} px, {:.0} DPI)",
+                    frame.id,
+                    inner_path.display(),
+                    inner.width,
+                    inner.height,
+                    inner.dpi
+                );
+            }
+        }
+
+        scanner.close()?;
+        println!(
+            "Done. Saved {saved_count} file(s) in {:.1}s total (post-processed in {:.2}s).",
+            job_t0.elapsed().as_secs_f64(),
+            proc_t0.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
 
     println!("Prescanning at {} DPI...", args.prescan_dpi);
     let pre_t0 = Instant::now();
@@ -405,23 +606,6 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         est.estimated_sec
     );
 
-    let export_opts = ExportOptions {
-        output_dir: args.out_dir,
-        prefix: args.prefix,
-        format: args.format,
-    };
-    let rectify_opts = RectifyOptions::default();
-    let adjustments = ColorAdjustments {
-        apply_scanner_icc: args.apply_scanner_icc,
-        auto_levels: args.auto_levels,
-        neutralize_white_border: args.neutralize_white_border,
-        black_point: args.black_point,
-        white_point: args.white_point,
-        gamma: args.gamma,
-        curve_points: args.curve_points,
-        saturation: args.saturation,
-    }
-    .clamped();
     if !adjustments.is_identity() {
         println!(
             "Tone pipeline: icc={}, auto_levels={}, neutralize_border={}, bp={:.0}, wp={:.0}, gamma={:.2}, curve={}, saturation={:+.1}",
@@ -514,8 +698,9 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     scanner.close()?;
     println!(
-        "Done. Saved {saved_count} file(s) in {:.1}s.",
-        fine_t0.elapsed().as_secs_f64()
+        "Done. Saved {saved_count} file(s) in {:.1}s fine ({:.1}s total).",
+        fine_t0.elapsed().as_secs_f64(),
+        job_t0.elapsed().as_secs_f64()
     );
     Ok(())
 }

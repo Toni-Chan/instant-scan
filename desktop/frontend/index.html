@@ -109,6 +109,7 @@
               <span id="bed-meta" class="meta-pill">No prescan yet</span>
             </div>
             <div class="pane-actions">
+              <button id="btn-bed-guides" class="btn btn-small btn-secondary is-active" type="button" aria-pressed="true" title="Toggle inner-frame reference lines (G)">Inner Guides</button>
               <button id="btn-redetect" class="btn btn-small btn-secondary" type="button" disabled>Re-detect</button>
               <button id="btn-add-frame" class="btn btn-small btn-secondary" type="button" disabled>Add Frame</button>
               <button id="btn-delete-frame" class="btn btn-small btn-danger" type="button" disabled>Delete</button>
@@ -144,6 +145,7 @@
             <span id="gallery-summary" class="meta-pill">No prescan yet</span>
           </div>
           <div class="pane-actions">
+            <button id="btn-toggle-inner-guides" class="btn btn-small btn-secondary is-active" type="button" aria-pressed="true" title="Toggle inner-frame reference lines (G)">Inner Guides</button>
             <label class="inline-select">
               <span>Size</span>
               <select id="gallery-size" aria-label="Gallery preview size">
@@ -442,6 +444,7 @@
             <span id="lightbox-subtitle" class="meta-pill"></span>
           </div>
           <div class="lightbox-actions">
+            <button id="btn-lb-guides" class="btn btn-small btn-secondary is-active" type="button" aria-pressed="true" title="Toggle inner-frame reference lines (G)">Inner Guides</button>
             <button id="btn-lb-rot-ccw" class="btn btn-small btn-secondary" type="button">⟲ 90°</button>
             <button id="btn-lb-rot-cw" class="btn btn-small btn-secondary" type="button">⟳ 90°</button>
             <button id="btn-lb-rot-180" class="btn btn-small btn-secondary" type="button">180°</button>
@@ -451,7 +454,9 @@
           </div>
         </div>
         <div class="lightbox-stage">
-          <img id="lightbox-img" alt="Full inspection preview" />
+          <div id="lightbox-preview-stage" class="preview-stage">
+            <img id="lightbox-img" alt="Full inspection preview" />
+          </div>
         </div>
       </div>
     </dialog>

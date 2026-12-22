@@ -62,7 +62,9 @@ instant-scan/
 | --- | --- | --- | --- | --- |
 | `ES00A1` | `04B8:013A` | EPSON Perfection V600 Photo (GT-X820) | `Interpreter A1.bundle` | `esintA1.dll` / `EsfwA1.bin` |
 | `ES00AD` | `04B8:0142` | EPSON Perfection V330 Photo (GT-F730) | `Interpreter AD.bundle` | `esintad.dll` / `esfwad.bin` |
-| `ES00DD` | `04B8:0151` | EPSON Perfection V800 / V850 Photo | `Interpreter DD.bundle` | `esintDD.dll` / `EsfwDD.bin` |
+| `ES00DD` | `04B8:014A` | EPSON Perfection V37 / V370 Photo | `Interpreter DD.bundle` | `esxuindd.dll` / `esfwdd.bin` (`usbscan.sys` + STI lock) |
+| `ES00EB` | `04B8:013D` | EPSON Perfection V39 | `Interpreter EB.bundle` | `esxuin*.dll` |
+| `ES0283` | `04B8:013F` | EPSON Perfection V39 II | `Interpreter 282.bundle` | `esxuin*.dll` |
 
 ---
 

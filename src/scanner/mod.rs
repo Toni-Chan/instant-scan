@@ -2,6 +2,8 @@ pub mod esci;
 #[cfg(feature = "epson-interpreter")]
 pub mod epson_interpreter;
 pub mod virtual_bed;
+#[cfg(target_os = "windows")]
+pub mod windows_usbscan;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

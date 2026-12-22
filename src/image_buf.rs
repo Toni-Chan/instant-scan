@@ -1,7 +1,5 @@
-use std::io::Cursor;
-
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use image::{DynamicImage, ImageFormat, RgbImage};
+use image::RgbImage;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ScanError;
@@ -299,11 +297,43 @@ impl ScanImage {
         }
     }
 
+    /// Exact lossless 180-degree rotation in-place with zero extra allocation.
+    pub fn rotate_180_in_place(&mut self) {
+        let n_px = (self.width as usize).saturating_mul(self.height as usize);
+        let half = n_px / 2;
+        match &mut self.pixels {
+            ImagePixels::Rgb8(buf) => {
+                for i in 0..half {
+                    let a = i * 3;
+                    let b = (n_px - 1 - i) * 3;
+                    buf.swap(a, b);
+                    buf.swap(a + 1, b + 1);
+                    buf.swap(a + 2, b + 2);
+                }
+            }
+            ImagePixels::Rgb16(buf) => {
+                for i in 0..half {
+                    let a = i * 3;
+                    let b = (n_px - 1 - i) * 3;
+                    buf.swap(a, b);
+                    buf.swap(a + 1, b + 1);
+                    buf.swap(a + 2, b + 2);
+                }
+            }
+        }
+    }
+
     /// Exact lossless cardinal clockwise rotation (`0`, `90`, `180`, `-90`/`270` degrees).
     pub fn rotate_cw_90_deg(&self, deg: i16) -> Self {
         let steps = (((deg as i32).rem_euclid(360) + 45) / 90) % 4;
         if steps == 0 {
             return self.clone();
+        }
+        if steps == 2 {
+            let mut copy = self.clone();
+            copy.rotate_180_in_place();
+            copy.origin_mm = (0.0, 0.0);
+            return copy;
         }
         let w = self.width as usize;
         let h = self.height as usize;
@@ -529,6 +559,9 @@ impl ScanImage {
 
     /// Encode a downscaled preview as a PNG data URL (`data:image/png;base64,...`).
     pub fn encode_png_data_url(&self, max_dim: u32) -> Result<String, ScanError> {
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+        use image::{ColorType, ImageEncoder};
+
         let mut img = self.to_rgb8_image();
         let longest = img.width().max(img.height());
         if max_dim > 0 && longest > max_dim {
@@ -537,9 +570,10 @@ impl ScanImage {
             let nh = ((img.height() as f64 * scale).round() as u32).max(1);
             img = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
         }
-        let mut buf = Cursor::new(Vec::new());
-        DynamicImage::ImageRgb8(img).write_to(&mut buf, ImageFormat::Png)?;
-        Ok(format!("data:image/png;base64,{}", BASE64.encode(buf.into_inner())))
+        let mut buf = Vec::with_capacity((img.width() as usize * img.height() as usize).min(1 << 20));
+        let encoder = PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::Sub);
+        encoder.write_image(img.as_raw(), img.width(), img.height(), ColorType::Rgb8.into())?;
+        Ok(format!("data:image/png;base64,{}", BASE64.encode(buf)))
     }
 }
 

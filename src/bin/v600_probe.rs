@@ -10,7 +10,7 @@ use instant_scan_core::FlatbedScanner;
 fn main() -> ExitCode {
     let mut do_identify = false;
     let mut prescan_out: Option<PathBuf> = None;
-    let mut model_id = "ES00A1".to_string();
+    let mut model_id: Option<String> = None;
 
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -18,12 +18,12 @@ fn main() -> ExitCode {
             "--identify" => do_identify = true,
             "--model" => {
                 if let Some(m) = it.next() {
-                    model_id = m;
+                    model_id = Some(m);
                 }
             }
             "--prescan" => {
                 if let Some(p) = it.next() {
-                    prescan_out = Some(PathBuf::from(p));
+                    prescan_out = Some(p.into());
                 }
             }
             "-h" | "--help" => {
@@ -90,12 +90,16 @@ USAGE:
     }
 
     println!("\nConnected USB Epson devices (VID 0x{EPSON_VENDOR_ID:04X}):");
+    let mut first_connected_model: Option<String> = None;
     match list_connected_epson_usb() {
         Ok(devs) if devs.is_empty() => {
-            println!("  0 Epson USB devices connected (macOS USB stack does not currently see VID 0x04B8 — wake scanner or replug cable).");
+            println!("  0 Epson USB devices connected (OS USB/usbscan stack does not currently see VID 0x04B8 — wake scanner, check power/cable, or replug).");
         }
         Ok(devs) => {
             for d in devs {
+                if first_connected_model.is_none() {
+                    first_connected_model = d.model_id.clone();
+                }
                 println!(
                     "  - {:04X}:{:04X} {} model={} serial={}",
                     d.vendor_id,
@@ -112,6 +116,14 @@ USAGE:
     }
 
     if do_identify || prescan_out.is_some() {
+        let default_model = if cfg!(target_os = "windows") {
+            "ES00DD"
+        } else {
+            "ES00A1"
+        };
+        let model_id = model_id
+            .or(first_connected_model)
+            .unwrap_or_else(|| default_model.to_string());
         println!("\nOpening Epson model {model_id}...");
         match EpsonInterpreterScanner::open_model(&model_id) {
             Ok(mut scanner) => {

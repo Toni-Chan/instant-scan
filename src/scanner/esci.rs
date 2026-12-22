@@ -53,6 +53,7 @@ pub struct EsciSession<C: EsciChannel> {
     channel: C,
     trace: bool,
     desynced: bool,
+    v370_gamma_uploaded: bool,
 }
 
 impl<C: EsciChannel> EsciSession<C> {
@@ -64,6 +65,7 @@ impl<C: EsciChannel> EsciSession<C> {
             channel,
             trace,
             desynced: false,
+            v370_gamma_uploaded: false,
         }
     }
 
@@ -128,6 +130,7 @@ impl<C: EsciChannel> EsciSession<C> {
         self.write_traced(&[ESC, b'@'])?;
         self.expect_ack("ESC @")?;
         self.desynced = false;
+        self.v370_gamma_uploaded = false;
         Ok(())
     }
 
@@ -262,29 +265,73 @@ impl<C: EsciChannel> EsciSession<C> {
         // Hardware ESC/I interpreters (e.g. V39 II Interpreter 282) only accept discrete optical
         // resolutions (300, 600, 1200, 2400, 4800). Scan at the lowest supported hardware DPI
         // >= requested_dpi, then downsample cleanly in software if needed.
+        let v370 = is_v370_family(id);
         let hw_dpi = select_hardware_dpi(requested_dpi, id);
         let px_per_mm = hw_dpi as f64 / MM_PER_INCH;
         let x_px = (clamped.x_mm * px_per_mm).round() as u32;
         let y_px = (clamped.y_mm * px_per_mm).round() as u32;
-        let max_w_px = (id.bed_width_mm * px_per_mm).floor() as u32;
-        let max_h_px = (id.bed_height_mm * px_per_mm).floor() as u32;
-        // Epson ESC_A requires width aligned to a multiple of 8 pixels for 8-bit/RGB on hardware.
+        let (max_w_px, max_h_px) = if v370 {
+            (
+                (id.bed_width_mm * px_per_mm + 1e-6).floor() as u32,
+                (id.bed_height_mm * px_per_mm + 1e-6).floor() as u32,
+            )
+        } else {
+            (
+                (id.bed_width_mm * px_per_mm).floor() as u32,
+                (id.bed_height_mm * px_per_mm).floor() as u32,
+            )
+        };
+        // Epson ESC_A requires width aligned to a multiple of 8 pixels for 8-bit/RGB on hardware
+        // (except V370 / esxw2ud.dll, which scans exact widths like 850x1170 at 100 DPI).
         let raw_w = (clamped.width_mm * px_per_mm).round().max(1.0) as u32;
-        let w_px = if id.optical_dpi >= 600 && raw_w >= 8 {
+        let w_px = if !v370 && id.optical_dpi >= 600 && raw_w >= 8 {
             (raw_w & !7).min(max_w_px & !7).max(8)
         } else {
             raw_w.min(max_w_px).max(1)
         };
         let h_px = (clamped.height_mm * px_per_mm).round().max(1.0) as u32;
-        let h_px = h_px.min(max_h_px.saturating_sub(y_px)).max(1);
+        let mut h_px = h_px.min(max_h_px.saturating_sub(y_px)).max(1);
+        if v370
+            && req.preview
+            && req.bit_depth == BitDepth::Bits8
+            && hw_dpi == 100
+            && x_px == 0
+            && y_px == 0
+            && w_px == 850
+            && h_px == 1170
+            && env_flag_default("INSTANT_SCAN_V370_FAST_PREVIEW", true)
+        {
+            // Match EsxuinDD.dll:0x1001e6d0 exact hardware fast-preview dimensions (0x352 x 0x491),
+            // which uses 1E 68 + 1E 48 to sweep the bed immediately without 64-line calibration.
+            h_px = 1169;
+        }
         let x_px = x_px.min(max_w_px.saturating_sub(w_px));
         let origin_mm = (x_px as f64 / px_per_mm, y_px as f64 / px_per_mm);
 
         let mut img = if id.extended_commands {
-            if id.optical_dpi >= 600 {
+            if v370 {
+                // Do not send `ESC @` before every pass: `open_model` already resets once on
+                // connect, and resetting between strips wipes EsxuinDD.dll's shading cache.
+                self.query_extended_status()?;
+                if !self.v370_gamma_uploaded {
+                    self.upload_identity_gamma_channel(b'R')?;
+                    self.upload_identity_gamma_channel(b'G')?;
+                    self.upload_identity_gamma_channel(b'B')?;
+                    self.v370_gamma_uploaded = true;
+                }
+            } else if id.optical_dpi >= 600 {
                 self.upload_identity_gamma()?;
             }
-            let params = build_fs_w_params(hw_dpi, x_px, y_px, w_px, h_px, req.bit_depth, req.preview);
+            let params = build_fs_w_params_for_identity(
+                id,
+                hw_dpi,
+                x_px,
+                y_px,
+                w_px,
+                h_px,
+                req.bit_depth,
+                req.preview,
+            );
             self.write_traced(&[FS, b'W'])?;
             let mut reply = [0u8; 1];
             self.read_exact(&mut reply)?;
@@ -293,6 +340,9 @@ impl<C: EsciChannel> EsciSession<C> {
                 let mut ack2 = [0u8; 1];
                 self.read_exact(&mut ack2)?;
                 if ack2[0] == ACK {
+                    if v370 {
+                        self.query_extended_status()?;
+                    }
                     self.read_fs_g_image(
                         w_px,
                         h_px,
@@ -361,11 +411,31 @@ impl<C: EsciChannel> EsciSession<C> {
         Ok(img)
     }
 
+    /// Query extended scanner status (`FS F`, 16 bytes), polling while warm-up bit `0x02` is set
+    /// (matching `esxw2ud.dll:0x18000fd6b` and `0x18000f2b0`).
+    fn query_extended_status(&mut self) -> Result<[u8; 16], ScanError> {
+        let mut status = [0u8; 16];
+        for _ in 0..30 {
+            self.write_traced(&[FS, b'F'])?;
+            self.read_exact(&mut status)?;
+            if (status[0] & 0x02) == 0 {
+                return Ok(status);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        Ok(status)
+    }
+
     /// Upload an identity 8-bit gamma LUT for all channels (`ESC z` with `'M'` = 0x4D).
     /// Required before `FS W` on `Interpreter 282` (V39 II) to populate its internal
     /// `0x1e7370` RGB gamma shadow buffer so `CalcGammaTblS` does not zero G/B LUTs.
     /// Tolerates NAK cleanly for scanners/mocks that do not implement `ESC z`.
     fn upload_identity_gamma(&mut self) -> Result<(), ScanError> {
+        self.upload_identity_gamma_channel(b'M')
+    }
+
+    /// Upload an identity 8-bit gamma LUT for the given `ESC z` channel selector (`'M'`, `'R'`, `'G'`, `'B'`).
+    fn upload_identity_gamma_channel(&mut self, channel: u8) -> Result<(), ScanError> {
         self.write_traced(&[ESC, b'z'])?;
         let mut ack = [0u8; 1];
         self.read_exact(&mut ack)?;
@@ -379,7 +449,7 @@ impl<C: EsciChannel> EsciSession<C> {
             )));
         }
         let mut payload = [0u8; 257];
-        payload[0] = b'M';
+        payload[0] = channel;
         for i in 0..256 {
             payload[1 + i] = i as u8;
         }
@@ -452,6 +522,9 @@ impl<C: EsciChannel> EsciSession<C> {
         }
 
         let mut last_reported_pct: i32 = -1;
+        // Reuse a single padded block buffer across all blocks (with +64B guard slack for
+        // Epson interpreters such as EsxuinDD.dll that write a trailing 0x00 at `buf[len]`).
+        let mut chunk_buf = vec![0u8; block_size.max(last_size) + 64];
         for b_idx in 0..total_blocks {
             // Never call INTWrite(CAN) while Interpreter 282 is in m_nPhase == 2 waiting for
             // INTRead(chunk); always complete the pending block read first so m_nPhase returns to 0.
@@ -460,8 +533,8 @@ impl<C: EsciChannel> EsciSession<C> {
             } else {
                 block_size
             };
-            let mut chunk = vec![0u8; len];
-            self.channel.read(&mut chunk).map_err(|e| {
+            let chunk = &mut chunk_buf[..len];
+            self.channel.read(chunk).map_err(|e| {
                 ScanError::Protocol(format!("FS G block {b_idx}/{total_blocks} ({len}B): {e}"))
             })?;
             if cancel.load(Ordering::Acquire) {
@@ -483,7 +556,7 @@ impl<C: EsciChannel> EsciSession<C> {
                     .join(" ");
                 eprintln!("[esci FS G blk {b_idx} ({len}B)] {preview}");
             }
-            raw.extend_from_slice(&chunk);
+            raw.extend_from_slice(chunk);
             let frac = (b_idx + 1) as f32 / total_blocks as f32;
             let pct = (frac * 100.0) as i32;
             if pct > last_reported_pct {
@@ -631,6 +704,97 @@ impl<C: EsciChannel> EsciSession<C> {
     }
 }
 
+fn env_flag(name: &str) -> bool {
+    env_flag_default(name, false)
+}
+
+fn env_flag_default(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(v) => {
+            let s = v.trim();
+            if s == "1" || s.eq_ignore_ascii_case("true") {
+                true
+            } else if s == "0" || s.eq_ignore_ascii_case("false") {
+                false
+            } else {
+                default
+            }
+        }
+        Err(_) => default,
+    }
+}
+
+fn is_v370_family(id: &EsciIdentity) -> bool {
+    id.model_name.contains("GT-F740")
+        || id.model_name.contains("GT-S640")
+        || id.model_name.contains("V370")
+        || id.model_name.contains("V37")
+}
+
+/// Build the 64-byte Epson `FS W` extended parameter block tailored for the connected model.
+///
+/// For the V37 / V370 / GT-F740 family (`EsxuinDD.dll`), matches `esxw2ud.dll`'s
+/// `HostExtScanCmd::SetupScanParameter`:
+/// - `p[27] = 0x00` (`ESC g` normal mode for color; `0x01` draft is 1-bit B&W only)
+/// - `p[28]` (`ESC d` lines per block) = `(0x10000 / row_bytes).clamp(1, 0xFE)` rounded down to even if `> 1`
+/// - `p[29] = 0x04` (`ESC Z` user gamma LUT uploaded via `ESC z`)
+/// - `p[33] = 0x00` (`ESC t`), `p[42..44] = 0`
+#[allow(clippy::too_many_arguments)]
+pub fn build_fs_w_params_for_identity(
+    id: &EsciIdentity,
+    dpi: u32,
+    x_px: u32,
+    y_px: u32,
+    w_px: u32,
+    h_px: u32,
+    bit_depth: BitDepth,
+    preview: bool,
+) -> [u8; 64] {
+    if !is_v370_family(id) {
+        return build_fs_w_params(dpi, x_px, y_px, w_px, h_px, bit_depth, preview);
+    }
+
+    let bytes_per_sample = (bit_depth.bits() as usize / 8).max(1);
+    let row_bytes = (w_px as usize).saturating_mul(3).saturating_mul(bytes_per_sample).max(1);
+    let mut lines = (0x10000usize / row_bytes).clamp(1, 0xFE);
+    if lines > 1 {
+        lines &= !1;
+    }
+
+    let mut p = [0u8; 64];
+    p[0..4].copy_from_slice(&dpi.to_le_bytes()); // 0x00: resolution X (ESC R)
+    p[4..8].copy_from_slice(&dpi.to_le_bytes()); // 0x04: resolution Y (ESC R)
+    p[8..12].copy_from_slice(&x_px.to_le_bytes()); // 0x08: offset X (ESC A)
+    p[12..16].copy_from_slice(&y_px.to_le_bytes()); // 0x0C: offset Y (ESC A)
+    p[16..20].copy_from_slice(&w_px.to_le_bytes()); // 0x10: width px (ESC A)
+    p[20..24].copy_from_slice(&h_px.to_le_bytes()); // 0x14: height px (ESC A)
+    p[24] = 0x13; // 0x18: color mode (ESC C): 3-channel RGB
+    p[25] = bit_depth.bits(); // 0x19: bit depth (ESC D): 8 or 16
+    p[26] = 0x00; // 0x1A: option / source (ESC e): reflective flatbed
+    p[27] = if preview
+        && bit_depth == BitDepth::Bits8
+        && dpi == 100
+        && x_px == 0
+        && y_px == 0
+        && w_px == 850
+        && h_px == 1169
+        && env_flag_default("INSTANT_SCAN_V370_FAST_PREVIEW", true)
+    {
+        0x01
+    } else {
+        0x00
+    }; // 0x1B: scan mode (ESC g): 0x01 fast-preview (EsxuinDD.dll:0x1001e6d0), else 0x00 normal
+    p[28] = lines as u8; // 0x1C: ESC d line count (even when > 1)
+    p[29] = 0x04; // 0x1D: ESC Z user gamma LUT (from ESC z)
+    p[33] = 0x00; // 0x21: ESC t
+    p[37] = 0x00; // 0x25: ESC N
+    if env_flag("INSTANT_SCAN_V370_SKIP_CAL") {
+        p[38] = 0x01;
+    }
+    p[42..44].copy_from_slice(&[0, 0]);
+    p
+}
+
 /// Build the 64-byte Epson `FS W` extended parameter block (verified against `Interpreter 282`).
 pub fn build_fs_w_params(
     dpi: u32,
@@ -729,7 +893,7 @@ fn select_hardware_dpi(requested_dpi: u32, id: &EsciIdentity) -> u32 {
     if !id.extended_commands || id.optical_dpi < 600 {
         return requested_dpi;
     }
-    if id.model_name.contains("V39") || id.optical_dpi == 4800 {
+    if id.model_name.contains("V39") || id.model_name.contains("GT-S650") {
         const V39_DPIS: &[u32] = &[300, 600, 1200, 2400, 4800];
         return V39_DPIS
             .iter()
@@ -1258,5 +1422,50 @@ mod tests {
         let can_pos = events.iter().position(|e| e == "write:CAN").expect("CAN must be sent");
         assert!(blk0_pos < can_pos, "block 0 must complete before CAN: {events:?}");
         assert!(!events[blk0_pos..].contains(&"write:ACK".to_string()));
+    }
+
+    #[test]
+    fn test_v370_fs_w_params_match_esxw2ud() {
+        let id = EsciIdentity {
+            optical_dpi: 4800,
+            max_x_px: 40800,
+            max_y_px: 56160,
+            bed_width_mm: 215.9,
+            bed_height_mm: 297.18,
+            extended_commands: true,
+            model_name: "EPSON GT-F740".to_string(),
+        };
+        let p = build_fs_w_params_for_identity(&id, 100, 0, 0, 848, 1169, BitDepth::Bits8, true);
+        assert_eq!(u32::from_le_bytes([p[0], p[1], p[2], p[3]]), 100);
+        assert_eq!(u32::from_le_bytes([p[16], p[17], p[18], p[19]]), 848);
+        assert_eq!(u32::from_le_bytes([p[20], p[21], p[22], p[23]]), 1169);
+        assert_eq!(p[24], 0x13);
+        assert_eq!(p[25], 8);
+        assert_eq!(p[26], 0x00);
+        assert_eq!(p[27], 0x00);
+        assert_eq!(p[28], 24); // 65536 / (848 * 3) = 25 -> rounded down to even 24
+        assert_eq!(p[29], 0x04);
+        assert_eq!(p[33], 0x00);
+        assert_eq!([p[42], p[43]], [0, 0]);
+    }
+
+    #[test]
+    fn test_v370_100dpi_full_bed_preview_enables_hardware_fast_preview() {
+        let id = EsciIdentity {
+            optical_dpi: 4800,
+            max_x_px: 40800,
+            max_y_px: 56160,
+            bed_width_mm: 215.9,
+            bed_height_mm: 297.18,
+            extended_commands: true,
+            model_name: "EPSON GT-F740".to_string(),
+        };
+        let fast = build_fs_w_params_for_identity(&id, 100, 0, 0, 850, 1169, BitDepth::Bits8, true);
+        assert_eq!(fast[27], 0x01);
+        assert_eq!(fast[29], 0x04);
+
+        let normal =
+            build_fs_w_params_for_identity(&id, 100, 0, 0, 850, 1169, BitDepth::Bits8, false);
+        assert_eq!(normal[27], 0x00);
     }
 }

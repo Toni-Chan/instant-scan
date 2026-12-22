@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use instant_scan_core::scanner::virtual_bed::VirtualFlatbedScanner;
 use instant_scan_core::{
-    align_frame_to_inner_window, companion_output_path, detect_frames, discover_scanners,
-    estimate_fine_scan, open_scanner, plan_fine_scans_for_mode,
+    align_frame_to_inner_window, align_frame_to_outer_edges, companion_output_path, detect_frames,
+    discover_scanners, estimate_fine_scan, open_scanner, plan_fine_scans_for_mode,
     preview_frame_upright_with_reframe, process_rectified_frame, refit_frame_for_format,
     save_scan_image, write_scan_image_to_path, AppSettings, BackendKind, BackgroundMode, BitDepth,
     ColorAdjustments, DetectOptions, DetectedBackground, DetectedFrame, ExportFormat,
@@ -34,6 +34,7 @@ impl Default for AppState {
     fn default() -> Self {
         let settings = AppSettings::load_default();
         let fallback_dir = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
             .map(|h| PathBuf::from(h).join("Pictures").join("InstantScans"))
             .unwrap_or_else(|_| PathBuf::from("./instant-scans"));
         let output_dir = settings
@@ -477,7 +478,9 @@ async fn auto_level_frame(
             .prescan
             .as_ref()
             .ok_or_else(|| "no prescan available".to_string())?;
-        align_frame_to_inner_window(prescan, &mut frame, 5.0, 5.0);
+        if !align_frame_to_inner_window(prescan, &mut frame, 5.0, 5.0) {
+            align_frame_to_outer_edges(prescan, &mut frame, 4.0, 5.0);
+        }
         Ok(frame)
     })
     .await

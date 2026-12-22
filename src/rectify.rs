@@ -123,48 +123,142 @@ pub fn rectify_frame_cancellable(
     let half_w_mm = out_w_mm * 0.5;
     let half_h_mm = out_h_mm * 0.5;
 
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 16);
+    let total_px = out_w as usize * out_h as usize;
+    let row_stride = out_w as usize * 3;
+    let cx_mm = refined.center_x_mm;
+    let cy_mm = refined.center_y_mm;
+    let (aabb_x0, aabb_y0, aabb_x1, aabb_y1) = refined.aabb_mm();
+    let img_x0 = fine_scan.origin_mm.0;
+    let img_y0 = fine_scan.origin_mm.1;
+    let img_x1 = img_x0 + fine_scan.width_mm();
+    let img_y1 = img_y0 + fine_scan.height_mm();
+    let oob_border_rgb_255: Option<[f64; 3]> =
+        if aabb_x0 < img_x0 || aabb_y0 < img_y0 || aabb_x1 > img_x1 || aabb_y1 > img_y1 {
+            let (b_side, b_top, b_bot) = refined
+                .format
+                .spec()
+                .map(|s| (s.border_side_mm, s.border_top_mm, s.border_bottom_mm))
+                .unwrap_or((4.5, 5.0, 15.0));
+            let m = sample_frame_border_median(
+                fine_scan,
+                &refined,
+                refined.width_mm * 0.5,
+                refined.height_mm * 0.5,
+                b_side,
+                b_top,
+                b_bot,
+            );
+            Some([m[0] as f64, m[1] as f64, m[2] as f64])
+        } else {
+            None
+        };
+    let src_w_f = fine_scan.width as f64;
+    let src_h_f = fine_scan.height as f64;
+
     let mut out_img = match fine_scan.bit_depth {
         BitDepth::Bits8 => {
-            let mut dst = vec![0u8; out_w as usize * out_h as usize * 3];
-            for oy in 0..out_h {
-                if oy % 32 == 0 && cancel.load(Ordering::Acquire) {
-                    return Err(ScanError::Cancelled);
+            let mut dst = vec![0u8; total_px * 3];
+            let rows_per_band = if threads > 1 && total_px >= 65_536 {
+                (out_h as usize).div_ceil(threads).max(16)
+            } else {
+                out_h as usize
+            };
+            let cancelled = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                for (band_idx, band) in dst.chunks_mut(rows_per_band * row_stride).enumerate() {
+                    let y_start = band_idx * rows_per_band;
+                    let cancelled_ref = &cancelled;
+                    s.spawn(move || {
+                        let band_rows = band.len() / row_stride;
+                        for local_y in 0..band_rows {
+                            let oy = (y_start + local_y) as u32;
+                            if local_y % 32 == 0 && cancel.load(Ordering::Acquire) {
+                                cancelled_ref.store(true, Ordering::Release);
+                                return;
+                            }
+                            let ly = -half_h_mm + (oy as f64 + 0.5) / ppm;
+                            let row = local_y * row_stride;
+                            for ox in 0..out_w {
+                                let lx = -half_w_mm + (ox as f64 + 0.5) / ppm;
+                                let bx = cx_mm + lx * cos_a - ly * sin_a;
+                                let by = cy_mm + lx * sin_a + ly * cos_a;
+                                let (sx, sy) = fine_scan.mm_to_px(bx, by);
+                                let rgb = if let Some(fill) = oob_border_rgb_255 {
+                                    if sx < 0.0 || sy < 0.0 || sx > src_w_f || sy > src_h_f {
+                                        fill
+                                    } else {
+                                        sample_catmull_rom(fine_scan, sx - 0.5, sy - 0.5)
+                                    }
+                                } else {
+                                    sample_catmull_rom(fine_scan, sx - 0.5, sy - 0.5)
+                                };
+                                let idx = row + ox as usize * 3;
+                                band[idx] = rgb[0].round().clamp(0.0, 255.0) as u8;
+                                band[idx + 1] = rgb[1].round().clamp(0.0, 255.0) as u8;
+                                band[idx + 2] = rgb[2].round().clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                    });
                 }
-                let ly = -half_h_mm + (oy as f64 + 0.5) / ppm;
-                let row = oy as usize * out_w as usize * 3;
-                for ox in 0..out_w {
-                    let lx = -half_w_mm + (ox as f64 + 0.5) / ppm;
-                    let bx = refined.center_x_mm + lx * cos_a - ly * sin_a;
-                    let by = refined.center_y_mm + lx * sin_a + ly * cos_a;
-                    let (sx, sy) = fine_scan.mm_to_px(bx, by);
-                    let rgb = sample_catmull_rom(fine_scan, sx - 0.5, sy - 0.5);
-                    let idx = row + ox as usize * 3;
-                    dst[idx] = rgb[0].round().clamp(0.0, 255.0) as u8;
-                    dst[idx + 1] = rgb[1].round().clamp(0.0, 255.0) as u8;
-                    dst[idx + 2] = rgb[2].round().clamp(0.0, 255.0) as u8;
-                }
+            });
+            if cancelled.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+                return Err(ScanError::Cancelled);
             }
             ScanImage::new_rgb8(out_w, out_h, fine_scan.dpi, (0.0, 0.0), dst)
         }
         BitDepth::Bits16 => {
-            let mut dst = vec![0u16; out_w as usize * out_h as usize * 3];
-            for oy in 0..out_h {
-                if oy % 32 == 0 && cancel.load(Ordering::Acquire) {
-                    return Err(ScanError::Cancelled);
+            let oob_border_rgb_16 =
+                oob_border_rgb_255.map(|f| [f[0] * 257.0, f[1] * 257.0, f[2] * 257.0]);
+            let mut dst = vec![0u16; total_px * 3];
+            let rows_per_band = if threads > 1 && total_px >= 65_536 {
+                (out_h as usize).div_ceil(threads).max(16)
+            } else {
+                out_h as usize
+            };
+            let cancelled = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                for (band_idx, band) in dst.chunks_mut(rows_per_band * row_stride).enumerate() {
+                    let y_start = band_idx * rows_per_band;
+                    let cancelled_ref = &cancelled;
+                    s.spawn(move || {
+                        let band_rows = band.len() / row_stride;
+                        for local_y in 0..band_rows {
+                            let oy = (y_start + local_y) as u32;
+                            if local_y % 32 == 0 && cancel.load(Ordering::Acquire) {
+                                cancelled_ref.store(true, Ordering::Release);
+                                return;
+                            }
+                            let ly = -half_h_mm + (oy as f64 + 0.5) / ppm;
+                            let row = local_y * row_stride;
+                            for ox in 0..out_w {
+                                let lx = -half_w_mm + (ox as f64 + 0.5) / ppm;
+                                let bx = cx_mm + lx * cos_a - ly * sin_a;
+                                let by = cy_mm + lx * sin_a + ly * cos_a;
+                                let (sx, sy) = fine_scan.mm_to_px(bx, by);
+                                let rgb = if let Some(fill) = oob_border_rgb_16 {
+                                    if sx < 0.0 || sy < 0.0 || sx > src_w_f || sy > src_h_f {
+                                        fill
+                                    } else {
+                                        sample_catmull_rom(fine_scan, sx - 0.5, sy - 0.5)
+                                    }
+                                } else {
+                                    sample_catmull_rom(fine_scan, sx - 0.5, sy - 0.5)
+                                };
+                                let idx = row + ox as usize * 3;
+                                band[idx] = rgb[0].round().clamp(0.0, 65535.0) as u16;
+                                band[idx + 1] = rgb[1].round().clamp(0.0, 65535.0) as u16;
+                                band[idx + 2] = rgb[2].round().clamp(0.0, 65535.0) as u16;
+                            }
+                        }
+                    });
                 }
-                let ly = -half_h_mm + (oy as f64 + 0.5) / ppm;
-                let row = oy as usize * out_w as usize * 3;
-                for ox in 0..out_w {
-                    let lx = -half_w_mm + (ox as f64 + 0.5) / ppm;
-                    let bx = refined.center_x_mm + lx * cos_a - ly * sin_a;
-                    let by = refined.center_y_mm + lx * sin_a + ly * cos_a;
-                    let (sx, sy) = fine_scan.mm_to_px(bx, by);
-                    let rgb = sample_catmull_rom(fine_scan, sx - 0.5, sy - 0.5);
-                    let idx = row + ox as usize * 3;
-                    dst[idx] = rgb[0].round().clamp(0.0, 65535.0) as u16;
-                    dst[idx + 1] = rgb[1].round().clamp(0.0, 65535.0) as u16;
-                    dst[idx + 2] = rgb[2].round().clamp(0.0, 65535.0) as u16;
-                }
+            });
+            if cancelled.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+                return Err(ScanError::Cancelled);
             }
             ScanImage::new_rgb16(out_w, out_h, fine_scan.dpi, (0.0, 0.0), dst)
         }
@@ -535,7 +629,9 @@ pub fn align_frame_to_inner_window(
             d_lx = (r.offset_mm - l.offset_mm) * 0.5;
         }
 
-        if angle_entries.is_empty() && d_lx == 0.0 && d_ly == 0.0 {
+        let has_opposite_pair =
+            (top.is_some() && bot.is_some()) || (left.is_some() && right.is_some());
+        if !has_opposite_pair {
             break;
         }
 
@@ -768,9 +864,65 @@ fn refine_frame_edges(img: &ScanImage, frame: &mut DetectedFrame, search_mm: f64
     refine_outer_edges(img, frame, search_mm);
 }
 
+/// Multi-iteration outer-card edge alignment fallback (used for round-frame prints whose circular
+/// inner photo window has no straight edges, as well as custom/low-contrast frames).
+pub fn align_frame_to_outer_edges(
+    img: &ScanImage,
+    frame: &mut DetectedFrame,
+    search_mm: f64,
+    max_angle_deg: f64,
+) {
+    let orig_angle = frame.rotation_deg;
+    let orig_cx = frame.center_x_mm;
+    let orig_cy = frame.center_y_mm;
+    let mut cum_angle = 0.0f64;
+    let mut cum_lx = 0.0f64;
+    let mut cum_ly = 0.0f64;
+    let max_shift = (search_mm * 0.85).max(1.0);
+
+    for iter in 0..2 {
+        let iter_search = if iter == 0 {
+            search_mm
+        } else {
+            (search_mm * 0.5).max(1.4)
+        };
+        let (d_lx, d_ly, d_deg) = compute_outer_edge_delta(img, frame, iter_search);
+        if d_lx == 0.0 && d_ly == 0.0 && d_deg == 0.0 {
+            break;
+        }
+        let step_lim = (iter_search * 0.7).max(0.8);
+        cum_lx = (cum_lx + d_lx.clamp(-step_lim, step_lim)).clamp(-max_shift, max_shift);
+        cum_ly = (cum_ly + d_ly.clamp(-step_lim, step_lim)).clamp(-max_shift, max_shift);
+        cum_angle = (cum_angle + d_deg.clamp(-max_angle_deg, max_angle_deg))
+            .clamp(-max_angle_deg, max_angle_deg);
+
+        let orig_rad = orig_angle.to_radians();
+        let (sin_o, cos_o) = orig_rad.sin_cos();
+        frame.center_x_mm = orig_cx + cum_lx * cos_o - cum_ly * sin_o;
+        frame.center_y_mm = orig_cy + cum_lx * sin_o + cum_ly * cos_o;
+        frame.rotation_deg = crate::detect::normalize_angle_deg(orig_angle + cum_angle);
+    }
+}
+
 /// Outer-edge fallback refinement along the 4 sides of the projected frame within `±search_mm`.
 /// Adjusts center and angle cautiously (clamped to `±1.5 mm` and `±1.5°`).
 fn refine_outer_edges(img: &ScanImage, frame: &mut DetectedFrame, search_mm: f64) {
+    let (d_lx, d_ly, mean_deg) = compute_outer_edge_delta(img, frame, search_mm);
+    let d_lx = d_lx.clamp(-1.5, 1.5);
+    let d_ly = d_ly.clamp(-1.5, 1.5);
+    let rad = frame.rotation_deg.to_radians();
+    let (sin_a, cos_a) = rad.sin_cos();
+    frame.center_x_mm += d_lx * cos_a - d_ly * sin_a;
+    frame.center_y_mm += d_lx * sin_a + d_ly * cos_a;
+    frame.rotation_deg =
+        crate::detect::normalize_angle_deg(frame.rotation_deg + mean_deg.clamp(-1.5, 1.5));
+}
+
+fn compute_outer_edge_delta(
+    img: &ScanImage,
+    frame: &DetectedFrame,
+    search_mm: f64,
+) -> (f64, f64, f64) {
     let hw = frame.width_mm * 0.5;
     let hh = frame.height_mm * 0.5;
 
@@ -783,34 +935,56 @@ fn refine_outer_edges(img: &ScanImage, frame: &mut DetectedFrame, search_mm: f64
     let mut d_ly = 0.0f64;
     let mut angle_deltas = Vec::new();
 
-    if let (Some((t_off, t_slope, t_str)), Some((b_off, b_slope, b_str))) = (top, bot) {
-        if t_str > 14.0 && b_str > 14.0 {
+    let span_w = (frame.width_mm - 12.0).max(10.0);
+    let span_h = (frame.height_mm - 12.0).max(10.0);
+    match (top, bot) {
+        (Some((t_off, t_slope, t_str)), Some((b_off, b_slope, b_str)))
+            if t_str > 14.0 && b_str > 14.0 =>
+        {
             d_ly = (b_off - t_off) * 0.5;
-            let span = (frame.width_mm - 12.0).max(10.0);
-            angle_deltas.push((-t_slope / span).atan().to_degrees());
-            angle_deltas.push((b_slope / span).atan().to_degrees());
+            angle_deltas.push((-t_slope / span_w).atan().to_degrees());
+            angle_deltas.push((b_slope / span_w).atan().to_degrees());
         }
+        (None, Some((b_off, b_slope, b_str))) if b_str > 18.0 => {
+            d_ly = b_off;
+            angle_deltas.push((b_slope / span_w).atan().to_degrees());
+        }
+        (Some((t_off, t_slope, t_str)), None) if t_str > 18.0 => {
+            d_ly = -t_off;
+            angle_deltas.push((-t_slope / span_w).atan().to_degrees());
+        }
+        _ => {}
     }
-    if let (Some((l_off, l_slope, l_str)), Some((r_off, r_slope, r_str))) = (left, right) {
-        if l_str > 14.0 && r_str > 14.0 {
+    match (left, right) {
+        (Some((l_off, l_slope, l_str)), Some((r_off, r_slope, r_str)))
+            if l_str > 14.0 && r_str > 14.0 =>
+        {
             d_lx = (r_off - l_off) * 0.5;
-            let span = (frame.height_mm - 12.0).max(10.0);
-            angle_deltas.push((l_slope / span).atan().to_degrees());
-            angle_deltas.push((-r_slope / span).atan().to_degrees());
+            angle_deltas.push((l_slope / span_h).atan().to_degrees());
+            angle_deltas.push((-r_slope / span_h).atan().to_degrees());
         }
+        (None, Some((r_off, r_slope, r_str))) if r_str > 18.0 => {
+            d_lx = r_off;
+            angle_deltas.push((-r_slope / span_h).atan().to_degrees());
+        }
+        (Some((l_off, l_slope, l_str)), None) if l_str > 18.0 => {
+            d_lx = -l_off;
+            angle_deltas.push((l_slope / span_h).atan().to_degrees());
+        }
+        _ => {}
     }
 
-    let d_lx = d_lx.clamp(-1.5, 1.5);
-    let d_ly = d_ly.clamp(-1.5, 1.5);
-    let rad = frame.rotation_deg.to_radians();
-    let (sin_a, cos_a) = rad.sin_cos();
-    frame.center_x_mm += d_lx * cos_a - d_ly * sin_a;
-    frame.center_y_mm += d_lx * sin_a + d_ly * cos_a;
-
-    if !angle_deltas.is_empty() {
-        let mean_deg = angle_deltas.iter().sum::<f64>() / angle_deltas.len() as f64;
-        frame.rotation_deg += mean_deg.clamp(-1.5, 1.5);
-    }
+    let mean_deg = if !angle_deltas.is_empty() {
+        angle_deltas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        if angle_deltas.len() == 4 {
+            0.5 * (angle_deltas[1] + angle_deltas[2])
+        } else {
+            angle_deltas[angle_deltas.len() / 2]
+        }
+    } else {
+        0.0
+    };
+    (d_lx, d_ly, mean_deg)
 }
 
 /// Returns `(median_outward_offset_mm, slope_end_minus_start_mm, mean_gradient_strength)`.
@@ -855,10 +1029,15 @@ fn measure_side_offset(
                 }
             }
         }
-        offsets.push((t, best_d));
-        strengths.push(best_g);
+        if best_g >= 8.0 {
+            offsets.push((t, best_d));
+            strengths.push(best_g);
+        }
     }
 
+    if offsets.len() < 8 {
+        return None;
+    }
     let mean_str = strengths.iter().sum::<f64>() / strengths.len() as f64;
     if mean_str < 10.0 {
         return None;

@@ -4,6 +4,8 @@
 //! into display-ready sRGB using the profile's 1D input LUTs, trilinear 3D CLUT, 1D output LUTs,
 //! PCS decoding (`Lab` or `XYZ`), Bradford D50->D65 adaptation, and sRGB companding.
 
+use std::sync::OnceLock;
+
 use crate::image_buf::{ImagePixels, ScanImage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,8 +21,19 @@ pub struct ScannerIccTransform {
     is_16bit: bool,
     grid: usize,
     in_luts: [Vec<f32>; 3],
+    in_luts_u8: [[f32; 256]; 3],
     clut: Vec<f32>,
     out_luts: [Vec<f32>; 3],
+}
+
+fn build_u8_in_luts(in_luts: &[Vec<f32>; 3]) -> [[f32; 256]; 3] {
+    let mut out = [[0.0f32; 256]; 3];
+    for ch in 0..3 {
+        for b in 0..256 {
+            out[ch][b] = interp_1d(&in_luts[ch], b as f32 / 255.0);
+        }
+    }
+    out
 }
 
 impl ScannerIccTransform {
@@ -113,11 +126,13 @@ impl ScannerIccTransform {
                     read_u16_vec(&mut pos, out_entries),
                 ];
 
+                let in_luts_u8 = build_u8_in_luts(&in_luts);
                 Some(Self {
                     pcs,
                     is_16bit: true,
                     grid,
                     in_luts,
+                    in_luts_u8,
                     clut,
                     out_luts,
                 })
@@ -155,11 +170,13 @@ impl ScannerIccTransform {
                     read_u8_vec(&mut pos, out_entries),
                 ];
 
+                let in_luts_u8 = build_u8_in_luts(&in_luts);
                 Some(Self {
                     pcs,
                     is_16bit: false,
                     grid,
                     in_luts,
+                    in_luts_u8,
                     clut,
                     out_luts,
                 })
@@ -168,12 +185,32 @@ impl ScannerIccTransform {
         }
     }
 
+    /// Transform 8-bit scanner RGB `[0..=255]` directly using precomputed 8-bit input LUTs.
+    #[inline]
+    pub fn transform_rgb8(&self, r: u8, g: u8, b: u8) -> [u8; 3] {
+        let (sr, sg, sb) = self.transform_mapped(
+            self.in_luts_u8[0][r as usize],
+            self.in_luts_u8[1][g as usize],
+            self.in_luts_u8[2][b as usize],
+        );
+        [
+            (sr * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+            (sg * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+            (sb * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+        ]
+    }
+
     /// Transform normalized scanner RGB `[0.0, 1.0]` into normalized sRGB `[0.0, 1.0]`.
     #[inline]
     pub fn transform_rgb(&self, r: f32, g: f32, b: f32) -> (f32, f32, f32) {
         let v0 = interp_1d(&self.in_luts[0], r);
         let v1 = interp_1d(&self.in_luts[1], g);
         let v2 = interp_1d(&self.in_luts[2], b);
+        self.transform_mapped(v0, v1, v2)
+    }
+
+    #[inline]
+    fn transform_mapped(&self, v0: f32, v1: f32, v2: f32) -> (f32, f32, f32) {
 
         let g_max = (self.grid - 1) as f32;
         let p0 = (v0 * g_max).clamp(0.0, g_max);
@@ -277,14 +314,35 @@ fn lab_to_xyz_d50(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
     (0.96422 * finv(fx), 1.0 * finv(fy), 0.82521 * finv(fz))
 }
 
+const SRGB_LUT_STEPS: usize = 4096;
+
+fn srgb_encode_lut() -> &'static [f32; SRGB_LUT_STEPS + 1] {
+    static LUT: OnceLock<Box<[f32; SRGB_LUT_STEPS + 1]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = Box::new([0.0f32; SRGB_LUT_STEPS + 1]);
+        for (i, slot) in table.iter_mut().enumerate() {
+            let u = i as f32 / SRGB_LUT_STEPS as f32;
+            *slot = if u <= 0.0031308 {
+                12.92 * u
+            } else {
+                1.055 * u.powf(1.0 / 2.4) - 0.055
+            };
+        }
+        table
+    })
+}
+
 #[inline]
 fn linear_to_srgb(u: f32) -> f32 {
     let u = u.clamp(0.0, 1.0);
     if u <= 0.0031308 {
-        12.92 * u
-    } else {
-        1.055 * u.powf(1.0 / 2.4) - 0.055
+        return 12.92 * u;
     }
+    let lut = srgb_encode_lut();
+    let t = u * SRGB_LUT_STEPS as f32;
+    let i = (t as usize).min(SRGB_LUT_STEPS - 1);
+    let f = t - i as f32;
+    lut[i] + (lut[i + 1] - lut[i]) * f
 }
 
 /// Apply the image's attached scanner ICC profile in-place to convert pixels to sRGB.
@@ -298,29 +356,70 @@ pub fn apply_scanner_icc_to_srgb(img: &mut ScanImage) -> bool {
         None => return false,
     };
 
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 16);
+
     match &mut img.pixels {
         ImagePixels::Rgb8(buf) => {
-            for px in buf.chunks_exact_mut(3) {
-                let (r, g, b) = transform.transform_rgb(
-                    px[0] as f32 / 255.0,
-                    px[1] as f32 / 255.0,
-                    px[2] as f32 / 255.0,
-                );
-                px[0] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
-                px[1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
-                px[2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+            let px_count = buf.len() / 3;
+            if threads > 1 && px_count >= 65_536 {
+                let chunk_bytes = ((px_count.div_ceil(threads)) * 3).max(3);
+                let tf = &transform;
+                std::thread::scope(|s| {
+                    for chunk in buf.chunks_mut(chunk_bytes) {
+                        s.spawn(move || {
+                            for px in chunk.chunks_exact_mut(3) {
+                                let out = tf.transform_rgb8(px[0], px[1], px[2]);
+                                px[0] = out[0];
+                                px[1] = out[1];
+                                px[2] = out[2];
+                            }
+                        });
+                    }
+                });
+            } else {
+                for px in buf.chunks_exact_mut(3) {
+                    let out = transform.transform_rgb8(px[0], px[1], px[2]);
+                    px[0] = out[0];
+                    px[1] = out[1];
+                    px[2] = out[2];
+                }
             }
         }
         ImagePixels::Rgb16(buf) => {
-            for px in buf.chunks_exact_mut(3) {
-                let (r, g, b) = transform.transform_rgb(
-                    px[0] as f32 / 65535.0,
-                    px[1] as f32 / 65535.0,
-                    px[2] as f32 / 65535.0,
-                );
-                px[0] = (r * 65535.0).round().clamp(0.0, 65535.0) as u16;
-                px[1] = (g * 65535.0).round().clamp(0.0, 65535.0) as u16;
-                px[2] = (b * 65535.0).round().clamp(0.0, 65535.0) as u16;
+            let px_count = buf.len() / 3;
+            if threads > 1 && px_count >= 65_536 {
+                let chunk_samples = ((px_count.div_ceil(threads)) * 3).max(3);
+                let tf = &transform;
+                std::thread::scope(|s| {
+                    for chunk in buf.chunks_mut(chunk_samples) {
+                        s.spawn(move || {
+                            for px in chunk.chunks_exact_mut(3) {
+                                let (r, g, b) = tf.transform_rgb(
+                                    px[0] as f32 / 65535.0,
+                                    px[1] as f32 / 65535.0,
+                                    px[2] as f32 / 65535.0,
+                                );
+                                px[0] = (r * 65535.0).round().clamp(0.0, 65535.0) as u16;
+                                px[1] = (g * 65535.0).round().clamp(0.0, 65535.0) as u16;
+                                px[2] = (b * 65535.0).round().clamp(0.0, 65535.0) as u16;
+                            }
+                        });
+                    }
+                });
+            } else {
+                for px in buf.chunks_exact_mut(3) {
+                    let (r, g, b) = transform.transform_rgb(
+                        px[0] as f32 / 65535.0,
+                        px[1] as f32 / 65535.0,
+                        px[2] as f32 / 65535.0,
+                    );
+                    px[0] = (r * 65535.0).round().clamp(0.0, 65535.0) as u16;
+                    px[1] = (g * 65535.0).round().clamp(0.0, 65535.0) as u16;
+                    px[2] = (b * 65535.0).round().clamp(0.0, 65535.0) as u16;
+                }
             }
         }
     }
