@@ -38,9 +38,12 @@ instant-scan/
 │   ├── rectify.rs              # Edge refinement & Catmull-Rom bicubic rectification
 │   ├── export.rs               # PNG (8/16), TIFF (8/16 + DPI + ICC), JPEG
 │   ├── scanner/
-│   │   ├── mod.rs              # Pluggable FlatbedScanner trait & registry
+│   │   ├── mod.rs              # Pluggable FlatbedScanner trait, OrientedScanner & discovery
 │   │   ├── esci.rs             # Pure-Rust Epson ESC/I & FS/I protocol state machine
-│   │   ├── epson_interpreter.rs # Direct Epson Interpreter backend (macOS CFBundle + nusb)
+│   │   ├── epson_interpreter.rs # Direct Epson Interpreter (macOS CFBundle + Windows usbscan.sys & registry discovery)
+│   │   ├── windows_usbscan.rs  # Windows stock usbscan.sys + STI lock & firmware transport
+│   │   ├── windows_wia.rs      # Universal Windows WIA 2.0 flatbed backend (any installed Windows driver)
+│   │   ├── escl.rs             # Driverless eSCL (AirScan / Mopria) network & IPP-USB backend
 │   │   └── virtual_bed.rs      # Virtual presets & file-backed flatbed backend
 │   └── bin/
 │       ├── instant_scan.rs     # Headless CLI pipeline
@@ -56,7 +59,20 @@ instant-scan/
 
 ---
 
-## Registered Epson Models
+## Universal Flatbed Support
+
+Instant Scan discovers scanners across multiple backends in priority order:
+
+1. **Direct Epson Interpreter (`epson:<MODEL>`)** — Fast native ESC/I + hardware fast-preview + automatic ICC profile on macOS (`Interpreter *.bundle`) and Windows (dynamic Windows Image Class registry discovery of installed `Esxuin*.dll` / `Esfw*.bin` over stock `usbscan.sys`).
+2. **Windows WIA 2.0 (`wia:<DEVICE_ID>`)** — Universal Windows backend supporting any flatbed scanner with an installed Windows driver (Canon, HP, Brother, Plustek, Epson, WSD network scanners, etc.).
+3. **eSCL / AirScan (`escl:http://<host>:<port>/eSCL`)** — Cross-platform driverless HTTP/XML scanning over Wi-Fi/LAN (auto-discovered via mDNS `_uscan._tcp.local.` or added manually via **+ Network…**) and IPP-USB.
+4. **Virtual & File Flatbeds (`virtual:dark-mixed`, `virtual:white-lid`, `--input <FILE>`)** — Offline testing and post-processing of existing flatbed scans.
+
+Per-scanner 180° bed orientation is persisted automatically per scanner ID via the **Flip Bed 180°** toggle in the Raw Bed view (or `--flip-bed-180` in the CLI).
+
+### Registered Epson Models
+
+Additional installed Epson models on Windows are discovered dynamically from the Windows Image Class registry (`DeviceData\ModelCode`, `ExtCmdModule`, `ExtBinModule`).
 
 | Model ID | USB VID:PID | Scanner | macOS Bundle | Windows Module |
 | --- | --- | --- | --- | --- |

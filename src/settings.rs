@@ -21,6 +21,16 @@ pub fn normalize_cardinal_deg(deg: i16) -> i16 {
     }
 }
 
+/// Normalize a flatbed orientation flip to `0` or `180` degrees.
+pub fn normalize_bed_flip_deg(deg: i16) -> i16 {
+    let norm = (deg as i32).rem_euclid(360);
+    if (90..270).contains(&norm) {
+        180
+    } else {
+        0
+    }
+}
+
 fn default_prescan_dpi() -> u32 {
     100
 }
@@ -99,6 +109,12 @@ pub struct AppSettings {
     /// Per-film default post-rectification output rotation (`0`, `90`, `-90`, `180`).
     #[serde(default)]
     pub format_default_angles: HashMap<InstantFormat, i16>,
+    /// Per-scanner flatbed orientation override (`0` or `180` degrees), keyed by scanner ID.
+    #[serde(default)]
+    pub scanner_bed_rotations: HashMap<String, i16>,
+    /// User-configured eSCL (AirScan) network/IPP-USB scanner base URLs.
+    #[serde(default)]
+    pub custom_escl_urls: Vec<String>,
     /// Global Crop & Reframe settings (strip scanned borders + synthetic frame + borderless inner).
     #[serde(default)]
     pub reframe: ReframeOptions,
@@ -121,6 +137,8 @@ impl Default for AppSettings {
             auto_scan_delay_sec: default_auto_scan_delay_sec(),
             gallery_size: default_gallery_size(),
             format_default_angles: HashMap::new(),
+            scanner_bed_rotations: HashMap::new(),
+            custom_escl_urls: Vec::new(),
             reframe: ReframeOptions::default(),
         }
     }
@@ -178,6 +196,18 @@ impl AppSettings {
         }
     }
 
+    pub fn bed_flip_override_for(&self, scanner_id: &str) -> Option<bool> {
+        self.scanner_bed_rotations
+            .get(scanner_id)
+            .copied()
+            .map(|deg| normalize_bed_flip_deg(deg) == 180)
+    }
+
+    pub fn set_bed_flip_180(&mut self, scanner_id: &str, flipped: bool) {
+        self.scanner_bed_rotations
+            .insert(scanner_id.to_string(), if flipped { 180 } else { 0 });
+    }
+
     pub fn normalize_all_angles(&mut self) {
         self.format_default_angles
             .retain(|_, v| {
@@ -185,6 +215,14 @@ impl AppSettings {
                 *v = norm;
                 norm != 0
             });
+        for v in self.scanner_bed_rotations.values_mut() {
+            *v = normalize_bed_flip_deg(*v);
+        }
+        let mut seen = std::collections::HashSet::new();
+        self.custom_escl_urls.retain(|u| {
+            let trimmed = u.trim().to_string();
+            !trimmed.is_empty() && seen.insert(trimmed)
+        });
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, ScanError> {
@@ -247,6 +285,9 @@ mod tests {
         s.set_default_angle(InstantFormat::InstaxWide, 90);
         s.set_default_angle(InstantFormat::Polaroid600, 270);
         s.set_default_angle(InstantFormat::InstaxMini, 0);
+        s.set_bed_flip_180("wia:test-scanner", true);
+        s.set_bed_flip_180("epson:ES00DD", false);
+        s.custom_escl_urls = vec!["http://192.168.1.50/eSCL".into()];
         s.reframe = ReframeOptions {
             enabled: true,
             inner_inset_mm: 0.8,
@@ -262,6 +303,10 @@ mod tests {
         assert_eq!(loaded.default_angle_for(InstantFormat::InstaxWide), 90);
         assert_eq!(loaded.default_angle_for(InstantFormat::Polaroid600), -90);
         assert_eq!(loaded.default_angle_for(InstantFormat::InstaxMini), 0);
+        assert_eq!(loaded.bed_flip_override_for("wia:test-scanner"), Some(true));
+        assert_eq!(loaded.bed_flip_override_for("epson:ES00DD"), Some(false));
+        assert_eq!(loaded.bed_flip_override_for("unknown"), None);
+        assert_eq!(loaded.custom_escl_urls, vec!["http://192.168.1.50/eSCL"]);
         assert_eq!(loaded.fine_dpi, 600);
         assert_eq!(loaded.adjustments.curve_points.len(), 4);
         assert!(loaded.reframe.enabled);

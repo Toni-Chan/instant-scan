@@ -151,6 +151,7 @@ impl VirtualFlatbedScanner {
             supported_dpis: vec![75, 100, 150, 300, 600],
             supports_16bit: true,
             icc_profile_path: None,
+            bed_rotated_180: false,
         };
         Self {
             caps,
@@ -179,6 +180,7 @@ impl VirtualFlatbedScanner {
             supported_dpis: vec![75, 100, 150, 300, 600],
             supports_16bit: true,
             icc_profile_path: None,
+            bed_rotated_180: false,
         };
         Ok(Self {
             caps,

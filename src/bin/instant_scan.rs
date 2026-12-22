@@ -6,14 +6,16 @@ use std::time::Instant;
 
 use instant_scan_core::adjust::preset_curve_points;
 use instant_scan_core::{
-    companion_output_path, detect_frames, estimate_fine_scan, normalize_cardinal_deg,
-    open_scanner, plan_fine_scans_for_mode, process_rectified_frame, save_scan_image,
-    write_scan_image_to_path, BackendKind, BackgroundMode, BitDepth, ColorAdjustments,
-    DetectOptions, ExportFormat, ExportOptions, FlatbedScanner, InstantFormat, RectifyOptions,
-    ReframeOptions, ScanPassMode, ScanRectMm, ScanRequest,
+    companion_output_path, detect_frames, discover_scanners, estimate_fine_scan,
+    normalize_cardinal_deg, open_scanner, plan_fine_scans_for_mode, process_rectified_frame,
+    save_scan_image, write_scan_image_to_path, BackendKind, BackgroundMode, BitDepth,
+    ColorAdjustments, DetectOptions, ExportFormat, ExportOptions, FlatbedScanner, InstantFormat,
+    RectifyOptions, ReframeOptions, ScanPassMode, ScanRectMm, ScanRequest,
 };
 
 struct CliArgs {
+    list_scanners: bool,
+    flip_bed_180: bool,
     scanner: String,
     input: Option<PathBuf>,
     input_dpi: f64,
@@ -95,6 +97,8 @@ fn parse_curve_spec(spec: &str) -> Result<Vec<[f32; 2]>, String> {
 
 fn parse_args() -> Result<CliArgs, String> {
     let mut args = CliArgs {
+        list_scanners: false,
+        flip_bed_180: false,
         scanner: "virtual:dark-mixed".to_string(),
         input: None,
         input_dpi: 300.0,
@@ -131,6 +135,8 @@ fn parse_args() -> Result<CliArgs, String> {
                 print_usage();
                 std::process::exit(0);
             }
+            "--list-scanners" => args.list_scanners = true,
+            "--flip-bed-180" => args.flip_bed_180 = true,
             "--scanner" => args.scanner = need_val()?,
             "--input" => args.input = Some(PathBuf::from(need_val()?)),
             "--input-dpi" => {
@@ -260,7 +266,9 @@ USAGE:
     instant-scan [OPTIONS]
 
 OPTIONS:
-    --scanner <ID>          virtual:dark-mixed | virtual:white-lid | epson:ES00A1
+    --list-scanners         List all discovered scanners (Epson Direct, Windows WIA, eSCL/AirScan, Virtual)
+    --scanner <ID>          auto | epson:<MODEL> | wia:<ID> | escl:<URL> | virtual:dark-mixed | virtual:white-lid
+    --flip-bed-180          Toggle 180-degree flatbed orientation for this run
     --input <FILE>          Use a scanned flatbed PNG/JPEG file as virtual bed
     --input-dpi <DPI>       DPI of --input image (default: 300)
     --prescan-dpi <DPI>     Prescan DPI for frame detection (default: 100)
@@ -292,16 +300,40 @@ OPTIONS:
 }
 
 fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if args.list_scanners {
+        let scanners = discover_scanners();
+        println!("Discovered {} scanner(s):", scanners.len());
+        for s in scanners {
+            let status = if s.available { "ready" } else { "offline" };
+            println!(
+                "  [{:<17}] ({:<7}) {:<34} {} — {}",
+                format!("{:?}", s.backend),
+                status,
+                s.id,
+                s.name,
+                s.detail
+            );
+        }
+        return Ok(());
+    }
+
     let mut scanner: Box<dyn FlatbedScanner> = if let Some(path) = &args.input {
-        Box::new(
-            instant_scan_core::scanner::virtual_bed::VirtualFlatbedScanner::from_image_file(
-                path,
-                args.input_dpi,
-            )?,
-        )
+        Box::new(instant_scan_core::OrientedScanner::new(
+            Box::new(
+                instant_scan_core::scanner::virtual_bed::VirtualFlatbedScanner::from_image_file(
+                    path,
+                    args.input_dpi,
+                )?,
+            ),
+            false,
+        ))
     } else {
         open_scanner(&args.scanner)?
     };
+    if args.flip_bed_180 {
+        let cur = scanner.bed_rotated_180();
+        scanner.set_bed_rotated_180(!cur);
+    }
 
     let caps = scanner.capabilities();
     println!(

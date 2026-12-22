@@ -108,6 +108,8 @@
       saturation: 0,
     },
     formatDefaultAngles: {},
+    scannerBedRotations: {},
+    customEsclUrls: [],
     reframe: {
       enabled: false,
       inner_inset_mm: 0.6,
@@ -148,6 +150,7 @@
     tabSavedCount: document.getElementById("tab-saved-count"),
     btnToggleInnerGuides: document.getElementById("btn-toggle-inner-guides"),
     btnBedGuides: document.getElementById("btn-bed-guides"),
+    btnFlipRawBed: document.getElementById("btn-flip-raw-bed"),
     gallerySize: document.getElementById("gallery-size"),
     btnGalleryRedetect: document.getElementById("btn-gallery-redetect"),
     galleryEmpty: document.getElementById("gallery-empty"),
@@ -157,7 +160,15 @@
     frameGallery: document.getElementById("frame-gallery"),
     scannerSelect: document.getElementById("scanner-select"),
     btnRefreshScanners: document.getElementById("btn-refresh-scanners"),
+    btnAddNetworkScanner: document.getElementById("btn-add-network-scanner"),
     btnOpenFile: document.getElementById("btn-open-file"),
+    netDialog: document.getElementById("network-scanner-dialog"),
+    netForm: document.getElementById("network-scanner-form"),
+    inpNetUrl: document.getElementById("inp-net-url"),
+    netError: document.getElementById("net-dialog-error"),
+    btnNetClose: document.getElementById("btn-net-close"),
+    btnNetCancel: document.getElementById("btn-net-cancel"),
+    btnNetSubmit: document.getElementById("btn-net-submit"),
     prescanDpi: document.getElementById("prescan-dpi"),
     bgMode: document.getElementById("bg-mode"),
     btnPrescan: document.getElementById("btn-prescan"),
@@ -271,6 +282,12 @@
     el.scannerSelect.disabled = busy;
     if (el.btnRefreshScanners) {
       el.btnRefreshScanners.disabled = busy;
+    }
+    if (el.btnAddNetworkScanner) {
+      el.btnAddNetworkScanner.disabled = busy;
+    }
+    if (el.btnFlipRawBed) {
+      el.btnFlipRawBed.disabled = busy || !state.caps;
     }
     if (busy) {
       el.btnScanSave.disabled = true;
@@ -667,6 +684,8 @@
       auto_scan_delay_sec: Math.max(3, Math.min(120, Math.round(Number(state.autoScanDelaySec) || 10))),
       gallery_size: state.gallerySize || "large",
       format_default_angles: angles,
+      scanner_bed_rotations: { ...state.scannerBedRotations },
+      custom_escl_urls: [...state.customEsclUrls],
       reframe: {
         enabled: Boolean(state.reframe.enabled),
         inner_inset_mm: Math.max(0, Math.min(4, Number(state.reframe.inner_inset_mm) || 0)),
@@ -746,6 +765,15 @@
         if (d !== 0) state.formatDefaultAngles[k] = d;
       }
     }
+    state.scannerBedRotations = {};
+    if (s.scanner_bed_rotations && typeof s.scanner_bed_rotations === "object") {
+      for (const [k, v] of Object.entries(s.scanner_bed_rotations)) {
+        state.scannerBedRotations[k] = Math.abs(Number(v) || 0) >= 90 ? 180 : 0;
+      }
+    }
+    state.customEsclUrls = Array.isArray(s.custom_escl_urls)
+      ? s.custom_escl_urls.filter((u) => typeof u === "string" && u.trim())
+      : [];
     if (s.reframe && typeof s.reframe === "object") {
       state.reframe = {
         enabled: Boolean(s.reframe.enabled),
@@ -1787,11 +1815,34 @@
     }
   }
 
+  function syncBedFlipButton() {
+    if (!el.btnFlipRawBed) return;
+    const flipped = Boolean(state.caps?.bed_rotated_180);
+    el.btnFlipRawBed.disabled = !state.caps || state.isScanning || state.isConnecting;
+    el.btnFlipRawBed.classList.toggle("is-active", flipped);
+    el.btnFlipRawBed.setAttribute("aria-pressed", String(flipped));
+    el.btnFlipRawBed.textContent = flipped ? "Bed Flipped 180°" : "Flip Bed 180°";
+  }
+
+  function isPhysicalScanner(s) {
+    return Boolean(s && s.backend && s.backend !== "virtual_flatbed");
+  }
+
+  function physicalPriority(s) {
+    if (!s || !s.available) return 99;
+    if (s.backend === "epson_interpreter") return 0;
+    if (s.backend === "windows_wia") return 1;
+    if (s.backend === "escl") return 2;
+    if (s.backend === "image_capture" || s.backend === "sane") return 3;
+    return 10;
+  }
+
   function renderUI() {
     const hasPrescan = Boolean(state.prescan);
     el.btnRedetect.disabled = !hasPrescan;
     el.btnGalleryRedetect.disabled = !hasPrescan;
     el.btnAddFrame.disabled = !hasPrescan;
+    syncBedFlipButton();
     const f = selectedFrame();
     el.btnDeleteFrame.disabled = !f;
     el.btnScanSave.disabled = !state.frames.some((x) => x.enabled);
@@ -1887,7 +1938,9 @@
       const prevSig = state.scanners.map((s) => `${s.id}:${s.available ? 1 : 0}`).join("|");
       const nextSig = scanners.map((s) => `${s.id}:${s.available ? 1 : 0}`).join("|");
       const changed = prevSig !== nextSig;
-      const physicalReady = scanners.filter((s) => s.available && s.id.startsWith("epson:"));
+      const physicalReady = scanners
+        .filter((s) => s.available && isPhysicalScanner(s))
+        .sort((a, b) => physicalPriority(a) - physicalPriority(b));
       const firstPhysical = physicalReady[0] || null;
       const firstReady = firstPhysical || scanners.find((s) => s.available);
 
@@ -1903,6 +1956,7 @@
         const opt = document.createElement("option");
         opt.value = s.id;
         opt.textContent = s.available ? s.name : `${s.name} (offline)`;
+        opt.title = s.detail || s.name;
         el.scannerSelect.appendChild(opt);
       }
 
@@ -1926,9 +1980,9 @@
 
       if (!silent && preferPhysical) {
         if (physicalReady.length === 0) {
-          setStatus("No USB Epson scanner seen by macOS — press a scanner button to wake or replug USB cable");
+          setStatus("No physical flatbed scanner found — check USB/network connection, power, or installed driver");
         } else {
-          setStatus(`Found ${physicalReady.length} USB Epson scanner(s)`);
+          setStatus(`Found ${physicalReady.length} physical flatbed scanner(s)`);
         }
       }
     } catch (err) {
@@ -1947,7 +2001,7 @@
     if (usbWatchTimer) return;
     usbWatchTimer = setInterval(() => {
       if (state.isConnecting || state.isScanning) return;
-      if (state.caps && state.caps.id.startsWith("epson:")) return;
+      if (state.caps && state.caps.backend !== "virtual_flatbed") return;
       refreshScanners({ preferPhysical: true, silent: true });
     }, 3000);
   }
@@ -1993,6 +2047,88 @@
   if (el.btnRefreshScanners) {
     el.btnRefreshScanners.addEventListener("click", () => {
       refreshScanners({ preferPhysical: true });
+    });
+  }
+
+  if (el.btnFlipRawBed) {
+    el.btnFlipRawBed.addEventListener("click", async () => {
+      if (!state.caps || state.isScanning || state.isConnecting) return;
+      clearAutoScanTimer();
+      const nextRotated = !Boolean(state.caps.bed_rotated_180);
+      el.btnFlipRawBed.disabled = true;
+      try {
+        const resp = await invoke("set_scanner_bed_flip", { rotated180: nextRotated });
+        state.caps.bed_rotated_180 = Boolean(resp.bed_rotated_180);
+        state.scannerBedRotations[state.caps.id] = state.caps.bed_rotated_180 ? 180 : 0;
+        if (resp.image_data_url && state.prescan) {
+          state.prescan.image_data_url = resp.image_data_url;
+          el.prescanImg.src = resp.image_data_url;
+          el.railBedThumb.src = resp.image_data_url;
+          state.frames = resp.frames;
+          state.previewUrls.clear();
+          state.savedByFrameId.clear();
+          renderUI();
+          scheduleAllPreviews(0, false);
+        } else {
+          syncBedFlipButton();
+        }
+        setStatus(
+          state.caps.bed_rotated_180
+            ? `Raw bed flipped 180° for ${state.caps.name} (saved)`
+            : `Raw bed orientation reset to 0° for ${state.caps.name} (saved)`
+        );
+      } catch (err) {
+        setStatus(`Flip bed failed: ${err}`);
+      } finally {
+        syncBedFlipButton();
+        notifyUserActivity();
+      }
+    });
+  }
+
+  if (el.btnAddNetworkScanner && el.netDialog) {
+    const closeNetDialog = () => {
+      if (el.netDialog.open) el.netDialog.close();
+    };
+    el.btnAddNetworkScanner.addEventListener("click", () => {
+      clearAutoScanTimer();
+      el.netError.hidden = true;
+      el.netError.textContent = "";
+      el.inpNetUrl.value = "";
+      el.btnNetSubmit.disabled = false;
+      el.btnNetSubmit.textContent = "Verify & Add";
+      el.netDialog.showModal();
+      el.inpNetUrl.focus();
+    });
+    el.btnNetClose?.addEventListener("click", closeNetDialog);
+    el.btnNetCancel?.addEventListener("click", closeNetDialog);
+    el.netDialog.addEventListener("click", (e) => {
+      if (e.target === el.netDialog) closeNetDialog();
+    });
+    el.netForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const url = el.inpNetUrl.value.trim();
+      if (!url) return;
+      el.netError.hidden = true;
+      el.btnNetSubmit.disabled = true;
+      el.btnNetSubmit.textContent = "Verifying…";
+      try {
+        const desc = await invoke("add_escl_scanner", { url });
+        const base = desc.id.replace(/^escl:/, "");
+        if (!state.customEsclUrls.includes(base)) {
+          state.customEsclUrls.push(base);
+        }
+        closeNetDialog();
+        await refreshScanners({ silent: true });
+        el.scannerSelect.value = desc.id;
+        await connectToScanner(desc.id, desc.name);
+      } catch (err) {
+        el.netError.textContent = String(err);
+        el.netError.hidden = false;
+      } finally {
+        el.btnNetSubmit.disabled = false;
+        el.btnNetSubmit.textContent = "Verify & Add";
+      }
     });
   }
 

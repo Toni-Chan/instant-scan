@@ -1734,7 +1734,7 @@ dependencies = [
 
 [[package]]
 name = "instant-scan-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1747,7 +1747,7 @@ dependencies = [
 
 [[package]]
 name = "instant-scan-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "instant-scan-core",

@@ -36,7 +36,8 @@ pub use rectify::{
     rectify_frame, rectify_frame_cancellable, ProcessedFrameOutput, RectifyOptions, ReframeOptions,
 };
 pub use scanner::{
-    discover_scanners, open_scanner, BackendKind, FlatbedScanner, ScanProgress, ScanRectMm,
-    ScanRequest, ScannerCapabilities, ScannerDescriptor,
+    discover_scanners, discover_scanners_with_escl_urls, open_scanner, rotate_rect_180_mm,
+    rotate_scan_image_180_in_bed, BackendKind, FlatbedScanner, OrientedScanner, ScanProgress,
+    ScanRectMm, ScanRequest, ScannerCapabilities, ScannerDescriptor,
 };
-pub use settings::{normalize_cardinal_deg, AppSettings};
+pub use settings::{normalize_bed_flip_deg, normalize_cardinal_deg, AppSettings};

@@ -3,16 +3,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use instant_scan_core::scanner::escl::{EsclEndpoint, EsclScanner};
 use instant_scan_core::scanner::virtual_bed::VirtualFlatbedScanner;
 use instant_scan_core::{
     align_frame_to_inner_window, align_frame_to_outer_edges, companion_output_path, detect_frames,
-    discover_scanners, estimate_fine_scan, open_scanner, plan_fine_scans_for_mode,
-    preview_frame_upright_with_reframe, process_rectified_frame, refit_frame_for_format,
-    save_scan_image, write_scan_image_to_path, AppSettings, BackendKind, BackgroundMode, BitDepth,
-    ColorAdjustments, DetectOptions, DetectedBackground, DetectedFrame, ExportFormat,
-    ExportOptions, FineScanEstimate, FlatbedScanner, InstantFormat, RectifyOptions, ReframeOptions,
-    ScanError, ScanImage, ScanPassMode, ScanProgress, ScanRequest, ScannerCapabilities,
-    ScannerDescriptor,
+    discover_scanners_with_escl_urls, estimate_fine_scan, normalize_angle_deg, open_scanner,
+    plan_fine_scans_for_mode, preview_frame_upright_with_reframe, process_rectified_frame,
+    refit_frame_for_format, rotate_scan_image_180_in_bed, save_scan_image,
+    write_scan_image_to_path, AppSettings, BackendKind, BackgroundMode, BitDepth, ColorAdjustments,
+    DetectOptions, DetectedBackground, DetectedFrame, ExportFormat, ExportOptions,
+    FineScanEstimate, FlatbedScanner, InstantFormat, OrientedScanner, RectifyOptions,
+    ReframeOptions, ScanError, ScanImage, ScanPassMode, ScanProgress, ScanRequest,
+    ScannerCapabilities, ScannerDescriptor,
 };
 use serde::Serialize;
 use tauri::{Emitter, Manager};
@@ -112,6 +114,13 @@ struct FineScanResponse {
     saved: Vec<SavedScanRecord>,
 }
 
+#[derive(Serialize)]
+struct FlipBedResponse {
+    bed_rotated_180: bool,
+    image_data_url: Option<String>,
+    frames: Vec<DetectedFrame>,
+}
+
 fn parse_bg_mode(mode: &str) -> BackgroundMode {
     match mode.trim().to_ascii_lowercase().as_str() {
         "dark" | "dark_backing" => BackgroundMode::DarkBacking,
@@ -132,8 +141,15 @@ fn emit_progress(app: &tauri::AppHandle, p: ScanProgress) {
 }
 
 #[tauri::command]
-async fn list_scanners() -> Result<Vec<ScannerDescriptor>, String> {
-    tauri::async_runtime::spawn_blocking(discover_scanners)
+async fn list_scanners(
+    state: tauri::State<'_, SharedAppState>,
+) -> Result<Vec<ScannerDescriptor>, String> {
+    let escl_urls = state
+        .0
+        .lock()
+        .map(|s| s.settings.custom_escl_urls.clone())
+        .unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || discover_scanners_with_escl_urls(&escl_urls))
         .await
         .map_err(|e| format!("list_scanners task failed: {e}"))
 }
@@ -190,9 +206,15 @@ async fn connect_scanner(
         if let Some(mut old) = old_scanner {
             let _ = old.close();
         }
-        let scanner = open_scanner(&id).map_err(map_scan_err)?;
-        let caps = scanner.capabilities();
+        let mut scanner = open_scanner(&id).map_err(map_scan_err)?;
+        let mut caps = scanner.capabilities();
         let mut guard = shared.lock().map_err(|_| "state lock poisoned".to_string())?;
+        if std::env::var("INSTANT_SCAN_ROTATE_BED_180").is_err() {
+            if let Some(saved_rot) = guard.settings.bed_flip_override_for(&caps.id) {
+                scanner.set_bed_rotated_180(saved_rot);
+                caps = scanner.capabilities();
+            }
+        }
         guard.caps = Some(caps.clone());
         guard.scanner = Some(scanner);
         Ok(caps)
@@ -215,7 +237,8 @@ fn load_virtual_bed_file(
     let Some(path) = path else {
         return Ok(None);
     };
-    let scanner = VirtualFlatbedScanner::from_image_file(&path, dpi).map_err(map_scan_err)?;
+    let raw_scanner = VirtualFlatbedScanner::from_image_file(&path, dpi).map_err(map_scan_err)?;
+    let scanner = OrientedScanner::new(Box::new(raw_scanner), false);
     let caps = scanner.capabilities();
 
     let mut guard = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
@@ -228,6 +251,96 @@ fn load_virtual_bed_file(
     guard.last_sec_per_mm_300 = None;
     guard.scanner = Some(Box::new(scanner));
     Ok(Some(caps))
+}
+
+#[tauri::command]
+async fn set_scanner_bed_flip(
+    rotated_180: bool,
+    state: tauri::State<'_, SharedAppState>,
+) -> Result<FlipBedResponse, String> {
+    let shared = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || -> Result<FlipBedResponse, String> {
+        let mut guard = shared.lock().map_err(|_| "state lock poisoned".to_string())?;
+        let prev_rotated = guard
+            .caps
+            .as_ref()
+            .map(|c| c.bed_rotated_180)
+            .unwrap_or(false);
+        let scanner = guard
+            .scanner
+            .as_mut()
+            .ok_or_else(|| "no scanner connected".to_string())?;
+        scanner.set_bed_rotated_180(rotated_180);
+        let caps = scanner.capabilities();
+        guard.caps = Some(caps.clone());
+        guard.settings.set_bed_flip_180(&caps.id, rotated_180);
+        let settings_copy = guard.settings.clone();
+
+        let flipped_now = prev_rotated != rotated_180;
+        let mut image_data_url = None;
+        if flipped_now {
+            if let Some(ref mut prescan) = guard.prescan {
+                rotate_scan_image_180_in_bed(prescan, caps.bed_width_mm, caps.bed_height_mm);
+                let mut display_prescan = prescan.clone();
+                instant_scan_core::apply_scanner_icc_to_srgb(&mut display_prescan);
+                image_data_url = Some(
+                    display_prescan
+                        .encode_png_data_url(1600)
+                        .map_err(map_scan_err)?,
+                );
+            }
+            for f in &mut guard.frames {
+                f.center_x_mm = (caps.bed_width_mm - f.center_x_mm).clamp(0.0, caps.bed_width_mm);
+                f.center_y_mm = (caps.bed_height_mm - f.center_y_mm).clamp(0.0, caps.bed_height_mm);
+                f.rotation_deg = normalize_angle_deg(f.rotation_deg + 180.0);
+            }
+        }
+        let frames = guard.frames.clone();
+        drop(guard);
+        let _ = settings_copy.save_default();
+
+        Ok(FlipBedResponse {
+            bed_rotated_180: caps.bed_rotated_180,
+            image_data_url,
+            frames,
+        })
+    })
+    .await
+    .map_err(|e| format!("set_scanner_bed_flip task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn add_escl_scanner(
+    url: String,
+    state: tauri::State<'_, SharedAppState>,
+) -> Result<ScannerDescriptor, String> {
+    let shared = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || -> Result<ScannerDescriptor, String> {
+        let ep = EsclEndpoint::parse(&url).map_err(map_scan_err)?;
+        let base_url = ep.base_url();
+        let scanner = EsclScanner::open(&base_url).map_err(map_scan_err)?;
+        let caps = scanner.capabilities();
+
+        let settings_copy = {
+            let mut guard = shared.lock().map_err(|_| "state lock poisoned".to_string())?;
+            if !guard.settings.custom_escl_urls.iter().any(|u| u == &base_url) {
+                guard.settings.custom_escl_urls.push(base_url.clone());
+            }
+            guard.settings.clone()
+        };
+        let _ = settings_copy.save_default();
+
+        Ok(ScannerDescriptor {
+            id: caps.id,
+            name: caps.name,
+            vendor: caps.vendor,
+            backend: BackendKind::Escl,
+            available: true,
+            detail: format!("eSCL / AirScan · {base_url}"),
+        })
+    })
+    .await
+    .map_err(|e| format!("add_escl_scanner task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -883,6 +996,8 @@ pub fn run() {
             save_settings,
             cancel_operation,
             connect_scanner,
+            set_scanner_bed_flip,
+            add_escl_scanner,
             load_virtual_bed_file,
             estimate_fine_scan_time,
             run_prescan,

@@ -352,9 +352,212 @@ pub fn discover_installed_epson_models() -> Vec<InstalledEpsonModel> {
     found
 }
 
+/// Metadata discovered dynamically from the Windows Image Class registry
+/// (`HKLM\SYSTEM\CurrentControlSet\Control\Class\{6bdd1fc6-810f-11d0-bec7-08002be2092f}\*`).
+#[cfg(target_os = "windows")]
+struct WinRegistryEpsonEntry {
+    model_id: String,
+    friendly_name: Option<String>,
+    product_id: Option<u16>,
+    ext_cmd_module: Option<String>,
+    ext_bin_module: Option<String>,
+    icm_profile: Option<String>,
+}
+
+#[cfg(target_os = "windows")]
+fn parse_vid_pid_from_device_id(hw_id: &str) -> Option<(u16, u16)> {
+    let lower = hw_id.to_ascii_lowercase();
+    let v_idx = lower.find("vid_")?;
+    let p_idx = lower.find("pid_")?;
+    let vid = u16::from_str_radix(lower.get(v_idx + 4..v_idx + 8)?, 16).ok()?;
+    let pid = u16::from_str_radix(lower.get(p_idx + 4..p_idx + 8)?, 16).ok()?;
+    Some((vid, pid))
+}
+
+#[cfg(target_os = "windows")]
+fn discover_epson_registry_entries() -> Vec<WinRegistryEpsonEntry> {
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as isize;
+    const KEY_READ: u32 = 0x0002_0019;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const ERROR_SUCCESS: i32 = 0;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegEnumKeyExW(
+            hkey: isize,
+            dw_index: u32,
+            lp_name: *mut u16,
+            lpcch_name: *mut u32,
+            lp_reserved: *mut u32,
+            lp_class: *mut u16,
+            lpcch_class: *mut u32,
+            lpft_last_write_time: *mut c_void,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn query_reg_string(hkey: isize, name: &str) -> Option<String> {
+        let wname = to_wide(name);
+        let mut rtype = 0u32;
+        let mut bytes = 0u32;
+        if RegQueryValueExW(
+            hkey,
+            wname.as_ptr(),
+            std::ptr::null_mut(),
+            &mut rtype,
+            std::ptr::null_mut(),
+            &mut bytes,
+        ) != ERROR_SUCCESS
+            || (rtype != REG_SZ && rtype != REG_EXPAND_SZ)
+            || bytes < 2
+            || bytes > 8192
+        {
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+        let mut out_bytes = (buf.len() * 2) as u32;
+        if RegQueryValueExW(
+            hkey,
+            wname.as_ptr(),
+            std::ptr::null_mut(),
+            &mut rtype,
+            buf.as_mut_ptr() as *mut u8,
+            &mut out_bytes,
+        ) != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
+    let mut out = Vec::new();
+    let class_path =
+        to_wide(r"SYSTEM\CurrentControlSet\Control\Class\{6bdd1fc6-810f-11d0-bec7-08002be2092f}");
+    let mut class_key: isize = 0;
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            class_path.as_ptr(),
+            0,
+            KEY_READ,
+            &mut class_key,
+        ) != ERROR_SUCCESS
+        {
+            return out;
+        }
+        let mut idx = 0u32;
+        loop {
+            let mut sub_buf = [0u16; 128];
+            let mut sub_len = sub_buf.len() as u32;
+            let rc = RegEnumKeyExW(
+                class_key,
+                idx,
+                sub_buf.as_mut_ptr(),
+                &mut sub_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if rc != ERROR_SUCCESS {
+                break;
+            }
+            idx += 1;
+            let sub_name = String::from_utf16_lossy(&sub_buf[..sub_len as usize]);
+            if !sub_name.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+
+            let mut dev_key: isize = 0;
+            let wsub = to_wide(&sub_name);
+            if RegOpenKeyExW(class_key, wsub.as_ptr(), 0, KEY_READ, &mut dev_key) != ERROR_SUCCESS
+            {
+                continue;
+            }
+
+            let match_id = query_reg_string(dev_key, "MatchingDeviceId");
+            let friendly_name = query_reg_string(dev_key, "FriendlyName")
+                .or_else(|| query_reg_string(dev_key, "DriverDesc"));
+            let icm_profile = query_reg_string(dev_key, "ICMProfile");
+            let pid_from_hw = match_id
+                .as_deref()
+                .and_then(parse_vid_pid_from_device_id)
+                .filter(|(vid, _)| *vid == EPSON_VENDOR_ID)
+                .map(|(_, pid)| pid);
+
+            let mut dd_key: isize = 0;
+            let wdd = to_wide("DeviceData");
+            if RegOpenKeyExW(dev_key, wdd.as_ptr(), 0, KEY_READ, &mut dd_key) == ERROR_SUCCESS {
+                let model_code = query_reg_string(dd_key, "ModelCode");
+                let ext_cmd = query_reg_string(dd_key, "ExtCmdModule");
+                let ext_bin = query_reg_string(dd_key, "ExtBinModule");
+                let dd_model = query_reg_string(dd_key, "Model");
+                RegCloseKey(dd_key);
+
+                let model_id = model_code.or_else(|| {
+                    ext_cmd.as_deref().and_then(|dll| {
+                        let lower = dll.to_ascii_lowercase();
+                        let sfx = lower.strip_prefix("esxuin")?.strip_suffix(".dll")?;
+                        if sfx.is_empty() || !sfx.chars().all(|c| c.is_ascii_alphanumeric()) {
+                            return None;
+                        }
+                        let up = sfx.to_ascii_uppercase();
+                        Some(if up.len() <= 2 {
+                            format!("ES00{up}")
+                        } else if up.len() == 3 {
+                            format!("ES0{up}")
+                        } else {
+                            format!("ES{up}")
+                        })
+                    })
+                });
+
+                if let Some(mid) = model_id {
+                    if pid_from_hw.is_some() || ext_cmd.is_some() {
+                        out.push(WinRegistryEpsonEntry {
+                            model_id: mid.to_ascii_uppercase(),
+                            friendly_name: friendly_name.or(dd_model),
+                            product_id: pid_from_hw,
+                            ext_cmd_module: ext_cmd,
+                            ext_bin_module: ext_bin,
+                            icm_profile,
+                        });
+                    }
+                }
+            }
+            RegCloseKey(dev_key);
+        }
+        RegCloseKey(class_key);
+    }
+    out
+}
+
 /// Windows discovery of Epson Scan interpreter DLLs (`esxuin*.dll`), firmware (`esfw*.bin`),
-/// and reflective ICC profiles. Extracts `Esxuin*.dll` / `Esfw*.bin` from `modusd.cab` into
-/// `%LOCALAPPDATA%\instant-scan\interpreters\<model_id>` if Windows hasn't copied them to `System32` yet.
+/// and reflective ICC profiles. Combines dynamic Windows Image Class registry inspection
+/// (for arbitrary installed Epson flatbed models) with `KNOWN_EPSON_MODELS` metadata and
+/// `modusd.cab` extraction fallback into `%LOCALAPPDATA%\instant-scan\interpreters\<model_id>`.
 #[cfg(target_os = "windows")]
 pub fn discover_installed_epson_models() -> Vec<InstalledEpsonModel> {
     let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
@@ -368,17 +571,32 @@ pub fn discover_installed_epson_models() -> Vec<InstalledEpsonModel> {
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
 
-    let mut found = Vec::new();
+    let reg_entries = discover_epson_registry_entries();
+    let mut candidate_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for spec in KNOWN_EPSON_MODELS {
-        let model_id = spec.model_id;
+        candidate_ids.insert(spec.model_id.to_string());
+    }
+    for r in &reg_entries {
+        candidate_ids.insert(r.model_id.clone());
+    }
+
+    let mut found = Vec::new();
+    for model_id in candidate_ids {
+        let spec = KNOWN_EPSON_MODELS.iter().find(|s| s.model_id == model_id);
+        let reg = reg_entries.iter().find(|r| r.model_id == model_id);
+
         let model_lower = model_id.to_ascii_lowercase();
         let suffix = model_id.trim_start_matches("ES").trim_start_matches('0');
-        let dll_name = format!("Esxuin{suffix}.dll");
-        let fw_name = format!("Esfw{suffix}.bin");
+        let dll_name = reg
+            .and_then(|r| r.ext_cmd_module.clone())
+            .unwrap_or_else(|| format!("Esxuin{suffix}.dll"));
+        let fw_name = reg
+            .and_then(|r| r.ext_bin_module.clone())
+            .unwrap_or_else(|| format!("Esfw{suffix}.bin"));
 
         let cache_dir = local_app_data
             .as_ref()
-            .map(|p| p.join("instant-scan").join("interpreters").join(model_id));
+            .map(|p| p.join("instant-scan").join("interpreters").join(&model_id));
 
         let mut search_dirs: Vec<PathBuf> = Vec::new();
         if let Some(ref d) = override_dir {
@@ -422,16 +640,27 @@ pub fn discover_installed_epson_models() -> Vec<InstalledEpsonModel> {
             }
         }
 
-        let icc_path = spec.icc_name.and_then(|icc| {
+        let icc_name = reg
+            .and_then(|r| r.icm_profile.as_deref())
+            .or_else(|| spec.and_then(|s| s.icc_name));
+        let icc_path = icc_name.and_then(|icc| {
             find_file_ci(&color_dir, icc)
                 .or_else(|| dll_path.as_ref().and_then(|p| p.parent()).and_then(|d| find_file_ci(d, icc)))
         });
 
+        let name = spec
+            .map(|s| s.name.to_string())
+            .or_else(|| reg.and_then(|r| r.friendly_name.clone()))
+            .unwrap_or_else(|| format!("EPSON {model_id}"));
+        let product_id = reg
+            .and_then(|r| r.product_id)
+            .or_else(|| spec.map(|s| s.product_id));
+
         if dll_path.is_some() || cab_path.is_file() || twain_dir.is_dir() {
             found.push(InstalledEpsonModel {
-                model_id: model_id.to_string(),
-                name: spec.name.to_string(),
-                product_id: Some(spec.product_id),
+                model_id,
+                name,
+                product_id,
                 command_type: None,
                 protocol: None,
                 interpreter_name: Some(dll_name),
@@ -1718,6 +1947,13 @@ impl EpsonInterpreterScanner {
             .as_ref()
             .and_then(|p| std::fs::read(p).ok());
 
+        let default_rotate_180 = spec.map(|s| s.rotate_bed_180).unwrap_or(false);
+        let rotate_bed_180 = match std::env::var("INSTANT_SCAN_ROTATE_BED_180") {
+            Ok(v) if v.trim() == "1" || v.trim().eq_ignore_ascii_case("true") => true,
+            Ok(v) if v.trim() == "0" || v.trim().eq_ignore_ascii_case("false") => false,
+            _ => default_rotate_180,
+        };
+
         let caps = ScannerCapabilities {
             id: format!("epson:{model_id}"),
             name: model_name,
@@ -1728,13 +1964,7 @@ impl EpsonInterpreterScanner {
             supported_dpis,
             supports_16bit: model_id != "ES0283",
             icc_profile_path: discovered.icc_path,
-        };
-
-        let default_rotate_180 = spec.map(|s| s.rotate_bed_180).unwrap_or(false);
-        let rotate_bed_180 = match std::env::var("INSTANT_SCAN_ROTATE_BED_180") {
-            Ok(v) if v.trim() == "1" || v.trim().eq_ignore_ascii_case("true") => true,
-            Ok(v) if v.trim() == "0" || v.trim().eq_ignore_ascii_case("false") => false,
-            _ => default_rotate_180,
+            bed_rotated_180: rotate_bed_180,
         };
 
         Ok(Self {
@@ -1751,6 +1981,15 @@ impl EpsonInterpreterScanner {
 impl FlatbedScanner for EpsonInterpreterScanner {
     fn capabilities(&self) -> ScannerCapabilities {
         self.caps.clone()
+    }
+
+    fn bed_rotated_180(&self) -> bool {
+        self.rotate_bed_180
+    }
+
+    fn set_bed_rotated_180(&mut self, rotated: bool) {
+        self.rotate_bed_180 = rotated;
+        self.caps.bed_rotated_180 = rotated;
     }
 
     fn prescan(&mut self, dpi: u32) -> Result<ScanImage, ScanError> {
