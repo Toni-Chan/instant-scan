@@ -12,9 +12,9 @@ use instant_scan_core::{
     refit_frame_for_format, rotate_scan_image_180_in_bed, save_scan_image,
     write_scan_image_to_path, AppSettings, BackendKind, BackgroundMode, BitDepth, ColorAdjustments,
     DetectOptions, DetectedBackground, DetectedFrame, ExportFormat, ExportOptions,
-    FineScanEstimate, FlatbedScanner, InstantFormat, OrientedScanner, RectifyOptions,
+    FineScanEstimate, FlatbedScanner, InstantFormat, LutInfo, OrientedScanner, RectifyOptions,
     ReframeOptions, ScanError, ScanImage, ScanPassMode, ScanProgress, ScanRequest,
-    ScannerCapabilities, ScannerDescriptor,
+    ScannerCapabilities, ScannerDescriptor, ColorLut,
 };
 use serde::Serialize;
 use tauri::{Emitter, Manager};
@@ -678,6 +678,30 @@ fn pick_output_dir(state: tauri::State<'_, SharedAppState>) -> Result<Option<Str
     }
 }
 
+#[tauri::command]
+fn pick_lut_file() -> Result<Option<LutInfo>, String> {
+    let chosen = rfd::FileDialog::new()
+        .add_filter("Color LUT (.cube, Hald CLUT .png)", &["cube", "png"])
+        .set_title("Choose sRGB Color LUT (.cube or Hald PNG)")
+        .pick_file();
+    let Some(path) = chosen else {
+        return Ok(None);
+    };
+    let lut = ColorLut::load_cached(&path).map_err(map_scan_err)?;
+    Ok(Some(lut.info(&path)))
+}
+
+#[tauri::command]
+async fn inspect_lut_file(path: String) -> Result<LutInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<LutInfo, String> {
+        let p = PathBuf::from(&path);
+        let lut = ColorLut::load_cached(&p).map_err(map_scan_err)?;
+        Ok(lut.info(&p))
+    })
+    .await
+    .map_err(|e| format!("inspect_lut_file task failed: {e}"))?
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn fine_scan_and_save(
@@ -1006,6 +1030,8 @@ pub fn run() {
             auto_level_frame,
             refit_frame_format,
             pick_output_dir,
+            pick_lut_file,
+            inspect_lut_file,
             fine_scan_and_save,
         ])
         .build(tauri::generate_context!())

@@ -174,25 +174,25 @@ fn http_request(
     };
     let _ = stream.set_read_timeout(Some(slice_timeout));
 
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: InstantScan/0.2\r\nConnection: close\r\n"
+    let mut req = Vec::with_capacity(256 + body.len());
+    req.extend_from_slice(
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: InstantScan/0.2\r\nConnection: close\r\n"
+        )
+        .as_bytes(),
     );
     if let Some(ct) = content_type {
-        req.push_str(&format!("Content-Type: {ct}\r\n"));
+        req.extend_from_slice(format!("Content-Type: {ct}\r\n").as_bytes());
     }
     if !body.is_empty() || method == "POST" {
-        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        req.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
     }
-    req.push_str("\r\n");
+    req.extend_from_slice(b"\r\n");
+    req.extend_from_slice(body);
 
     stream
-        .write_all(req.as_bytes())
-        .map_err(|e| ScanError::Protocol(format!("eSCL write header failed: {e}")))?;
-    if !body.is_empty() {
-        stream
-            .write_all(body)
-            .map_err(|e| ScanError::Protocol(format!("eSCL write body failed: {e}")))?;
-    }
+        .write_all(&req)
+        .map_err(|e| ScanError::Protocol(format!("eSCL write failed: {e}")))?;
     let _ = stream.flush();
 
     let deadline = Instant::now() + timeout;

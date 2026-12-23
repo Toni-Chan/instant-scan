@@ -1,7 +1,7 @@
-﻿param(
+param(
     [switch]$Install,
     [switch]$SkipBuild,
-    [string]$Version = "0.3.0"
+    [string]$Version = "0.4.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -84,7 +84,7 @@ if ($Install) {
         $sc = $Wsh.CreateShortcut($lnkPath)
         $sc.TargetPath = $TargetExe
         $sc.WorkingDirectory = $InstallDir
-        $sc.Description = "Instant Scan — Polaroid & Instax Flatbed Scanner"
+        $sc.Description = "Instant Scan - Polaroid & Instax Flatbed Scanner"
         if (Test-Path $TargetIcon) {
             $sc.IconLocation = "$TargetIcon,0"
         }

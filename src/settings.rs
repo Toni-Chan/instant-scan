@@ -65,6 +65,8 @@ fn default_adjustments() -> ColorAdjustments {
         gamma: 1.22,
         curve_points: vec![[0.0, 0.0], [1.0, 1.0]],
         saturation: 0.0,
+        lut_path: None,
+        lut_strength: 1.0,
     }
 }
 fn default_true() -> bool {
@@ -281,6 +283,8 @@ mod tests {
         s.gallery_size = "spotlight".into();
         s.adjustments.gamma = 1.35;
         s.adjustments.saturation = 12.0;
+        s.adjustments.lut_path = Some("C:/LUTs/portra400.cube".into());
+        s.adjustments.lut_strength = 0.75;
         s.adjustments.curve_points = vec![[0.0, 0.0], [0.25, 0.30], [0.75, 0.80], [1.0, 1.0]];
         s.set_default_angle(InstantFormat::InstaxWide, 90);
         s.set_default_angle(InstantFormat::Polaroid600, 270);
@@ -308,6 +312,11 @@ mod tests {
         assert_eq!(loaded.bed_flip_override_for("unknown"), None);
         assert_eq!(loaded.custom_escl_urls, vec!["http://192.168.1.50/eSCL"]);
         assert_eq!(loaded.fine_dpi, 600);
+        assert_eq!(
+            loaded.adjustments.lut_path.as_deref(),
+            Some("C:/LUTs/portra400.cube")
+        );
+        assert!((loaded.adjustments.lut_strength - 0.75).abs() < 1e-6);
         assert_eq!(loaded.adjustments.curve_points.len(), 4);
         assert!(loaded.reframe.enabled);
         assert_eq!(loaded.reframe.border_rgb, [255, 255, 255]);

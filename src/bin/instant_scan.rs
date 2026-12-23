@@ -9,8 +9,8 @@ use instant_scan_core::{
     companion_output_path, detect_frames, discover_scanners, estimate_fine_scan,
     normalize_cardinal_deg, open_scanner, plan_fine_scans_for_mode, process_rectified_frame,
     save_scan_image, write_scan_image_to_path, BackendKind, BackgroundMode, BitDepth,
-    ColorAdjustments, DetectOptions, ExportFormat, ExportOptions, FlatbedScanner, InstantFormat,
-    RectifyOptions, ReframeOptions, ScanPassMode, ScanRectMm, ScanRequest,
+    ColorAdjustments, ColorLut, DetectOptions, ExportFormat, ExportOptions, FlatbedScanner,
+    InstantFormat, RectifyOptions, ReframeOptions, ScanPassMode, ScanRectMm, ScanRequest,
 };
 
 struct CliArgs {
@@ -31,6 +31,8 @@ struct CliArgs {
     curve_spec: String,
     curve_points: Vec<[f32; 2]>,
     saturation: f32,
+    lut_path: Option<PathBuf>,
+    lut_strength: f32,
     apply_scanner_icc: bool,
     auto_levels: bool,
     neutralize_white_border: bool,
@@ -114,6 +116,8 @@ fn parse_args() -> Result<CliArgs, String> {
         curve_spec: "linear".to_string(),
         curve_points: vec![[0.0, 0.0], [1.0, 1.0]],
         saturation: 0.0,
+        lut_path: None,
+        lut_strength: 1.0,
         apply_scanner_icc: true,
         auto_levels: true,
         neutralize_white_border: false,
@@ -215,6 +219,15 @@ fn parse_args() -> Result<CliArgs, String> {
                     .map_err(|_| "invalid --saturation (expected -100..100)".to_string())?
                     .clamp(-100.0, 100.0);
             }
+            "--lut" => {
+                args.lut_path = Some(PathBuf::from(need_val()?));
+            }
+            "--lut-strength" => {
+                let raw = need_val()?
+                    .parse::<f32>()
+                    .map_err(|_| "invalid --lut-strength (expected 0..100)".to_string())?;
+                args.lut_strength = (raw.clamp(0.0, 100.0)) / 100.0;
+            }
             "--format-angle" => {
                 let raw = need_val()?;
                 let Some((fmt_s, deg_s)) = raw.split_once('=') else {
@@ -286,6 +299,8 @@ OPTIONS:
     --gamma <0.40..2.50>    Midtone gamma lift (default: 1.22)
     --curve <PRESET|PTS>    linear | polaroid | s-curve | shadow-lift | x:y,...
     --saturation <VAL>      Global output saturation, -100..100 (default: 0)
+    --lut <FILE>            Apply an sRGB .cube (3D/1D) or Hald CLUT .png color LUT
+    --lut-strength <0..100> LUT blend intensity percentage (default: 100)
     --pass-mode <MODE>      smart | single | per-frame (default: smart)
     --no-merge-strips       Alias for --pass-mode per-frame
     --single-sweep          Scan full bed once at --fine-dpi (auto-enabled on hardware <= 300 DPI)
@@ -351,6 +366,23 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         format: args.format,
     };
     let rectify_opts = RectifyOptions::default();
+    let lut_summary = if let Some(ref lut_p) = args.lut_path {
+        let lut = ColorLut::load_cached(lut_p)?;
+        let info = lut.info(lut_p);
+        let dim = if info.kind == "3D" {
+            format!("{}^3", info.size)
+        } else {
+            format!("{} 1D", info.size)
+        };
+        Some(format!(
+            "{} ({dim}, {:.0}%)",
+            info.title.as_deref().unwrap_or(&info.name),
+            args.lut_strength * 100.0
+        ))
+    } else {
+        None
+    };
+
     let adjustments = ColorAdjustments {
         apply_scanner_icc: args.apply_scanner_icc,
         auto_levels: args.auto_levels,
@@ -360,6 +392,8 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         gamma: args.gamma,
         curve_points: args.curve_points,
         saturation: args.saturation,
+        lut_path: args.lut_path.as_ref().map(|p| p.display().to_string()),
+        lut_strength: args.lut_strength,
     }
     .clamped();
 
@@ -481,7 +515,7 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
 
         if !adjustments.is_identity() {
             println!(
-                "Tone pipeline: icc={}, auto_levels={}, neutralize_border={}, bp={:.0}, wp={:.0}, gamma={:.2}, curve={}, saturation={:+.1}",
+                "Tone pipeline: icc={}, auto_levels={}, neutralize_border={}, bp={:.0}, wp={:.0}, gamma={:.2}, curve={}, saturation={:+.1}, lut={}",
                 adjustments.apply_scanner_icc,
                 adjustments.auto_levels,
                 adjustments.neutralize_white_border,
@@ -489,7 +523,8 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
                 adjustments.white_point,
                 adjustments.gamma,
                 args.curve_spec,
-                adjustments.saturation
+                adjustments.saturation,
+                lut_summary.as_deref().unwrap_or("none")
             );
         }
 
@@ -640,7 +675,7 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     if !adjustments.is_identity() {
         println!(
-            "Tone pipeline: icc={}, auto_levels={}, neutralize_border={}, bp={:.0}, wp={:.0}, gamma={:.2}, curve={}, saturation={:+.1}",
+            "Tone pipeline: icc={}, auto_levels={}, neutralize_border={}, bp={:.0}, wp={:.0}, gamma={:.2}, curve={}, saturation={:+.1}, lut={}",
             adjustments.apply_scanner_icc,
             adjustments.auto_levels,
             adjustments.neutralize_white_border,
@@ -648,7 +683,8 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             adjustments.white_point,
             adjustments.gamma,
             args.curve_spec,
-            adjustments.saturation
+            adjustments.saturation,
+            lut_summary.as_deref().unwrap_or("none")
         );
     }
 

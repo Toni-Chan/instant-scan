@@ -32,7 +32,8 @@ instant-scan/
 │   ├── error.rs                # ScanError enum
 │   ├── formats.rs              # Instant print millimeter specs & matching
 │   ├── image_buf.rs            # 8/16-bit RGB ScanImage with mm↔px calibration
-│   ├── adjust.rs               # Global contrast & saturation (8/16-bit)
+│   ├── adjust.rs               # Global levels, gamma, PCHIP curve, saturation & LUT pipeline
+│   ├── lut.rs                  # sRGB .cube (3D/1D) & Hald CLUT PNG tetrahedral LUT engine
 │   ├── detect.rs               # Background segmentation, OBB hull, chin orientation
 │   ├── planner.rs              # Y-overlapping strip merge planner
 │   ├── rectify.rs              # Edge refinement & Catmull-Rom bicubic rectification

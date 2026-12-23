@@ -238,6 +238,23 @@
             </div>
             <input id="inp-saturation" type="range" min="-100" max="100" step="1" value="0" />
           </div>
+          <div class="control-stack lut-block">
+            <div class="slider-header">
+              <span>sRGB Color LUT</span>
+              <span id="lut-badge" class="meta-pill lut-badge">None</span>
+            </div>
+            <div class="lut-row">
+              <button id="btn-pick-lut" class="btn btn-small btn-secondary" type="button" title="Load a .cube (3D/1D) or Hald CLUT .png sRGB LUT">Load .cube / Hald…</button>
+              <button id="btn-clear-lut" class="btn btn-small btn-secondary" type="button" hidden title="Remove active LUT">✕ Clear</button>
+            </div>
+            <div id="lut-strength-wrap" class="control-stack is-disabled">
+              <div class="slider-header">
+                <label for="inp-lut-strength">LUT Strength</label>
+                <span id="lut-strength-value" class="slider-value">100%</span>
+              </div>
+              <input id="inp-lut-strength" type="range" min="0" max="100" step="1" value="100" disabled />
+            </div>
+          </div>
           <div class="auto-scan-row">
             <label class="toggle-row" for="inp-auto-scan">
               <input id="inp-auto-scan" type="checkbox" checked />

@@ -1,10 +1,13 @@
 //! Global output color adjustments (scanner ICC -> sRGB, auto/manual black & white point
 //! levels, midtone gamma, monotonic PCHIP tone curves, and saturation) for rectified scans.
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 use crate::icc::apply_scanner_icc_to_srgb;
 use crate::image_buf::{ImagePixels, ScanImage};
+use crate::lut::ColorLut;
 
 fn default_true() -> bool {
     true
@@ -20,6 +23,10 @@ fn default_gamma() -> f32 {
 
 fn default_curve_points() -> Vec<[f32; 2]> {
     vec![[0.0, 0.0], [1.0, 1.0]]
+}
+
+fn default_lut_strength() -> f32 {
+    1.0
 }
 
 /// Named tone-curve presets (control points in normalized `0.0..=1.0`).
@@ -79,6 +86,12 @@ pub struct ColorAdjustments {
     /// Saturation adjustment in `-100.0..=100.0` (`-100` = grayscale, `0.0` = neutral, `+100` = `2.0x`).
     #[serde(default)]
     pub saturation: f32,
+    /// Optional path to an sRGB `.cube` (3D/1D) or Hald CLUT `.png` color LUT applied after tone/saturation.
+    #[serde(default)]
+    pub lut_path: Option<String>,
+    /// Blend intensity for `lut_path` in `0.0..=1.0` (default `1.0` = 100%).
+    #[serde(default = "default_lut_strength")]
+    pub lut_strength: f32,
 }
 
 impl Default for ColorAdjustments {
@@ -92,6 +105,8 @@ impl Default for ColorAdjustments {
             gamma: 1.0,
             curve_points: default_curve_points(),
             saturation: 0.0,
+            lut_path: None,
+            lut_strength: default_lut_strength(),
         }
     }
 }
@@ -161,6 +176,17 @@ impl ColorAdjustments {
         } else {
             0.0
         };
+        let lut_path = self
+            .lut_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let lut_strength = if self.lut_strength.is_finite() {
+            self.lut_strength.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         Self {
             apply_scanner_icc: self.apply_scanner_icc,
             auto_levels: self.auto_levels,
@@ -170,6 +196,8 @@ impl ColorAdjustments {
             gamma,
             curve_points: sanitize_curve_points(&self.curve_points),
             saturation,
+            lut_path,
+            lut_strength,
         }
     }
 
@@ -180,12 +208,20 @@ impl ColorAdjustments {
             || !is_curve_identity(&self.curve_points)
     }
 
+    pub fn has_color_lut(&self) -> bool {
+        self.lut_path
+            .as_deref()
+            .map(|p| !p.trim().is_empty())
+            .unwrap_or(false)
+            && self.lut_strength > 1e-4
+    }
+
     pub fn is_tone_identity(&self) -> bool {
         !self.auto_levels && !self.has_tone_lut() && self.saturation.abs() < 1e-4
     }
 
     pub fn is_identity(&self) -> bool {
-        !self.apply_scanner_icc && self.is_tone_identity()
+        !self.apply_scanner_icc && self.is_tone_identity() && !self.has_color_lut()
     }
 }
 
@@ -392,6 +428,7 @@ fn compute_auto_levels(img: &ScanImage, neutralize_white_border: bool) -> [(f32,
 /// 2. Auto black/white point levels (`p0.5` / `p99.5` -> `0..246`).
 /// 3. Combined 1025-entry LUT: manual black/white point -> midtone gamma -> PCHIP tone curve.
 /// 4. Saturation.
+/// 5. Optional sRGB creative/color LUT (`.cube` 3D/1D or Hald CLUT `.png`) with strength blend.
 pub fn apply_color_adjustments(img: &mut ScanImage, adj: &ColorAdjustments) {
     let adj = adj.clamped();
 
@@ -399,70 +436,76 @@ pub fn apply_color_adjustments(img: &mut ScanImage, adj: &ColorAdjustments) {
         apply_scanner_icc_to_srgb(img);
     }
 
-    if adj.is_tone_identity() {
-        return;
-    }
+    if !adj.is_tone_identity() {
+        let auto_params = if adj.auto_levels {
+            Some(compute_auto_levels(img, adj.neutralize_white_border))
+        } else {
+            None
+        };
 
-    let auto_params = if adj.auto_levels {
-        Some(compute_auto_levels(img, adj.neutralize_white_border))
-    } else {
-        None
-    };
+        let tone_lut = if adj.has_tone_lut() {
+            Some(ToneLut::build(&adj))
+        } else {
+            None
+        };
 
-    let tone_lut = if adj.has_tone_lut() {
-        Some(ToneLut::build(&adj))
-    } else {
-        None
-    };
+        let sat_factor = (1.0 + adj.saturation / 100.0).clamp(0.0, 2.0);
+        let has_sat = adj.saturation.abs() >= 1e-4;
 
-    let sat_factor = (1.0 + adj.saturation / 100.0).clamp(0.0, 2.0);
-    let has_sat = adj.saturation.abs() >= 1e-4;
+        let adjust_rgb = |mut r: f32, mut g: f32, mut b: f32| -> (f32, f32, f32) {
+            if let Some([(bp0, wp0, tw0), (bp1, wp1, tw1), (bp2, wp2, tw2)]) = auto_params {
+                r = ((r - bp0) / (wp0 - bp0).max(0.15) * tw0).clamp(0.0, 1.0);
+                g = ((g - bp1) / (wp1 - bp1).max(0.15) * tw1).clamp(0.0, 1.0);
+                b = ((b - bp2) / (wp2 - bp2).max(0.15) * tw2).clamp(0.0, 1.0);
+            }
 
-    let adjust_rgb = |mut r: f32, mut g: f32, mut b: f32| -> (f32, f32, f32) {
-        if let Some([(bp0, wp0, tw0), (bp1, wp1, tw1), (bp2, wp2, tw2)]) = auto_params {
-            r = ((r - bp0) / (wp0 - bp0).max(0.15) * tw0).clamp(0.0, 1.0);
-            g = ((g - bp1) / (wp1 - bp1).max(0.15) * tw1).clamp(0.0, 1.0);
-            b = ((b - bp2) / (wp2 - bp2).max(0.15) * tw2).clamp(0.0, 1.0);
-        }
+            if let Some(ref lut) = tone_lut {
+                r = lut.sample(r);
+                g = lut.sample(g);
+                b = lut.sample(b);
+            }
 
-        if let Some(ref lut) = tone_lut {
-            r = lut.sample(r);
-            g = lut.sample(g);
-            b = lut.sample(b);
-        }
+            if has_sat {
+                let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                r = (y + (r - y) * sat_factor).clamp(0.0, 1.0);
+                g = (y + (g - y) * sat_factor).clamp(0.0, 1.0);
+                b = (y + (b - y) * sat_factor).clamp(0.0, 1.0);
+            }
+            (r, g, b)
+        };
 
-        if has_sat {
-            let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            r = (y + (r - y) * sat_factor).clamp(0.0, 1.0);
-            g = (y + (g - y) * sat_factor).clamp(0.0, 1.0);
-            b = (y + (b - y) * sat_factor).clamp(0.0, 1.0);
-        }
-        (r, g, b)
-    };
-
-    match &mut img.pixels {
-        ImagePixels::Rgb8(buf) => {
-            for px in buf.chunks_exact_mut(3) {
-                let (r, g, b) = adjust_rgb(
-                    px[0] as f32 / 255.0,
-                    px[1] as f32 / 255.0,
-                    px[2] as f32 / 255.0,
-                );
-                px[0] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
-                px[1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
-                px[2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+        match &mut img.pixels {
+            ImagePixels::Rgb8(buf) => {
+                for px in buf.chunks_exact_mut(3) {
+                    let (r, g, b) = adjust_rgb(
+                        px[0] as f32 / 255.0,
+                        px[1] as f32 / 255.0,
+                        px[2] as f32 / 255.0,
+                    );
+                    px[0] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
+                    px[1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+                    px[2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            ImagePixels::Rgb16(buf) => {
+                for px in buf.chunks_exact_mut(3) {
+                    let (r, g, b) = adjust_rgb(
+                        px[0] as f32 / 65535.0,
+                        px[1] as f32 / 65535.0,
+                        px[2] as f32 / 65535.0,
+                    );
+                    px[0] = (r * 65535.0).round().clamp(0.0, 65535.0) as u16;
+                    px[1] = (g * 65535.0).round().clamp(0.0, 65535.0) as u16;
+                    px[2] = (b * 65535.0).round().clamp(0.0, 65535.0) as u16;
+                }
             }
         }
-        ImagePixels::Rgb16(buf) => {
-            for px in buf.chunks_exact_mut(3) {
-                let (r, g, b) = adjust_rgb(
-                    px[0] as f32 / 65535.0,
-                    px[1] as f32 / 65535.0,
-                    px[2] as f32 / 65535.0,
-                );
-                px[0] = (r * 65535.0).round().clamp(0.0, 65535.0) as u16;
-                px[1] = (g * 65535.0).round().clamp(0.0, 65535.0) as u16;
-                px[2] = (b * 65535.0).round().clamp(0.0, 65535.0) as u16;
+    }
+
+    if adj.has_color_lut() {
+        if let Some(ref path_str) = adj.lut_path {
+            if let Ok(lut) = ColorLut::load_cached(Path::new(path_str)) {
+                lut.apply_to_image(img, adj.lut_strength);
             }
         }
     }
@@ -670,6 +713,40 @@ mod tests {
                 assert_eq!(d[0], 0);
                 assert!((d[3] as i32 - 128).abs() <= 2);
                 assert_eq!(d[6], 255);
+            }
+            _ => panic!("expected Rgb8"),
+        }
+    }
+
+    #[test]
+    fn color_lut_runs_even_when_tone_controls_are_neutral() {
+        let path = std::env::temp_dir().join(format!(
+            "instant_scan_adjust_lut_test_{}.cube",
+            std::process::id()
+        ));
+        let cube = "\
+TITLE \"Warm Boost\"
+LUT_1D_SIZE 2
+0.0 0.0 0.0
+1.0 0.5 0.0
+";
+        std::fs::write(&path, cube).unwrap();
+        let mut img = ScanImage::new_rgb8(1, 1, 300.0, (0.0, 0.0), vec![200, 200, 200]);
+        apply_color_adjustments(
+            &mut img,
+            &ColorAdjustments {
+                apply_scanner_icc: false,
+                lut_path: Some(path.display().to_string()),
+                lut_strength: 1.0,
+                ..ColorAdjustments::default()
+            },
+        );
+        let _ = std::fs::remove_file(&path);
+        match img.pixels {
+            ImagePixels::Rgb8(d) => {
+                assert_eq!(d[0], 200);
+                assert!((d[1] as i32 - 100).abs() <= 1);
+                assert_eq!(d[2], 0);
             }
             _ => panic!("expected Rgb8"),
         }

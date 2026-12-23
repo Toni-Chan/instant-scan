@@ -1434,3 +1434,45 @@ input[type="range"] {
   border-top: 1px solid var(--border);
   background: #14161d;
 }
+
+.lut-block {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+  gap: 8px;
+}
+
+.lut-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lut-row #btn-pick-lut {
+  flex: 1;
+}
+
+.lut-badge {
+  max-width: 155px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lut-badge.is-loaded {
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.lut-badge.is-missing {
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.14);
+}
+
+#lut-strength-wrap.is-disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}

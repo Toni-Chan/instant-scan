@@ -5,6 +5,7 @@ pub mod export;
 pub mod formats;
 pub mod icc;
 pub mod image_buf;
+pub mod lut;
 pub mod planner;
 pub mod rectify;
 pub mod scanner;
@@ -26,6 +27,7 @@ pub use formats::{
     FormatMatch, FormatSpec, InstantFormat, STANDARD_FORMATS,
 };
 pub use image_buf::{BitDepth, ImagePixels, ScanImage, MM_PER_INCH};
+pub use lut::{ColorLut, LutInfo};
 pub use planner::{
     estimate_fine_scan, plan_fine_scans, plan_fine_scans_for_mode, FineScanEstimate,
     PlannedScanStrip, ScanPassMode,

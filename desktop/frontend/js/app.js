@@ -106,7 +106,11 @@
       gamma: 1.22,
       curve_points: [[0, 0], [1, 1]],
       saturation: 0,
+      lut_path: null,
+      lut_strength: 1.0,
     },
+    lutInfo: null,
+    lutMissing: false,
     formatDefaultAngles: {},
     scannerBedRotations: {},
     customEsclUrls: [],
@@ -238,6 +242,12 @@
     whitePointValue: document.getElementById("white-point-value"),
     inpSaturation: document.getElementById("inp-saturation"),
     saturationValue: document.getElementById("saturation-value"),
+    lutBadge: document.getElementById("lut-badge"),
+    btnPickLut: document.getElementById("btn-pick-lut"),
+    btnClearLut: document.getElementById("btn-clear-lut"),
+    lutStrengthWrap: document.getElementById("lut-strength-wrap"),
+    inpLutStrength: document.getElementById("inp-lut-strength"),
+    lutStrengthValue: document.getElementById("lut-strength-value"),
     btnResetColor: document.getElementById("btn-reset-color"),
     inpAutoScan: document.getElementById("inp-auto-scan"),
     inpAutoDelay: document.getElementById("inp-auto-delay"),
@@ -753,7 +763,33 @@
           ? clonePoints(s.adjustments.curve_points)
           : [[0, 0], [1, 1]],
         saturation: Number.isFinite(Number(s.adjustments.saturation)) ? Number(s.adjustments.saturation) : 0,
+        lut_path: typeof s.adjustments.lut_path === "string" && s.adjustments.lut_path.trim()
+          ? s.adjustments.lut_path.trim()
+          : null,
+        lut_strength: Number.isFinite(Number(s.adjustments.lut_strength))
+          ? Math.max(0, Math.min(1, Number(s.adjustments.lut_strength)))
+          : 1.0,
       };
+      state.lutInfo = null;
+      state.lutMissing = false;
+      if (state.adjustments.lut_path) {
+        const savedLutPath = state.adjustments.lut_path;
+        invoke("inspect_lut_file", { path: savedLutPath })
+          .then((info) => {
+            if (state.adjustments.lut_path === savedLutPath) {
+              state.lutInfo = info;
+              state.lutMissing = false;
+              syncLutControls();
+            }
+          })
+          .catch(() => {
+            if (state.adjustments.lut_path === savedLutPath) {
+              state.lutInfo = null;
+              state.lutMissing = true;
+              syncLutControls();
+            }
+          });
+      }
     }
     if (s.curve_preset) {
       setSelectIfValid(el.inpCurvePreset, s.curve_preset);
@@ -802,6 +838,40 @@
     notifyUserActivity();
   }
 
+  function syncLutControls() {
+    if (!el.lutBadge) return;
+    const path = state.adjustments.lut_path;
+    const hasLut = Boolean(path);
+    const pct = Math.round(Math.max(0, Math.min(1, Number(state.adjustments.lut_strength ?? 1.0))) * 100);
+    el.inpLutStrength.value = String(pct);
+    el.lutStrengthValue.textContent = `${pct}%`;
+    el.inpLutStrength.disabled = !hasLut;
+    el.lutStrengthWrap.classList.toggle("is-disabled", !hasLut);
+    el.btnClearLut.hidden = !hasLut;
+
+    el.lutBadge.classList.remove("is-loaded", "is-missing");
+    if (!hasLut) {
+      el.lutBadge.textContent = "None";
+      el.lutBadge.title = "No color LUT loaded";
+    } else if (state.lutMissing) {
+      const base = path.split(/[/\\]/).pop() || path;
+      el.lutBadge.textContent = `Missing: ${base}`;
+      el.lutBadge.title = `LUT file not found: ${path}`;
+      el.lutBadge.classList.add("is-missing");
+    } else if (state.lutInfo) {
+      const label = state.lutInfo.title || state.lutInfo.name;
+      const dim = state.lutInfo.kind === "3D" ? `${state.lutInfo.size}³` : `${state.lutInfo.size} 1D`;
+      el.lutBadge.textContent = `${label} · ${dim}`;
+      el.lutBadge.title = `${state.lutInfo.path} (${state.lutInfo.kind}, ${dim})`;
+      el.lutBadge.classList.add("is-loaded");
+    } else {
+      const base = path.split(/[/\\]/).pop() || path;
+      el.lutBadge.textContent = base;
+      el.lutBadge.title = path;
+      el.lutBadge.classList.add("is-loaded");
+    }
+  }
+
   function syncColorControls() {
     el.inpApplyIcc.checked = Boolean(state.adjustments.apply_scanner_icc);
     el.inpAutoLevels.checked = Boolean(state.adjustments.auto_levels);
@@ -815,6 +885,7 @@
     el.whitePointValue.textContent = String(Math.round(Number(state.adjustments.white_point) || 255));
     el.inpSaturation.value = String(state.adjustments.saturation);
     el.saturationValue.textContent = formatSigned(state.adjustments.saturation);
+    syncLutControls();
     renderToneCurve();
   }
 
@@ -2582,6 +2653,52 @@
     notifyUserActivity();
   });
 
+  if (el.btnPickLut) {
+    el.btnPickLut.addEventListener("click", async () => {
+      clearAutoScanTimer();
+      try {
+        const info = await invoke("pick_lut_file");
+        if (!info) return;
+        state.adjustments.lut_path = info.path;
+        state.lutInfo = info;
+        state.lutMissing = false;
+        syncLutControls();
+        scheduleAllPreviews(0, true);
+        scheduleSaveSettings(0);
+        const dim = info.kind === "3D" ? `${info.size}³` : `${info.size} 1D`;
+        setStatus(`Loaded sRGB LUT: ${info.title || info.name} (${dim})`);
+      } catch (err) {
+        setStatus(`LUT load failed: ${err}`);
+      } finally {
+        notifyUserActivity();
+      }
+    });
+  }
+
+  if (el.btnClearLut) {
+    el.btnClearLut.addEventListener("click", () => {
+      state.adjustments.lut_path = null;
+      state.lutInfo = null;
+      state.lutMissing = false;
+      syncLutControls();
+      scheduleAllPreviews(0, true);
+      scheduleSaveSettings(0);
+      setStatus("Cleared color LUT");
+      notifyUserActivity();
+    });
+  }
+
+  if (el.inpLutStrength) {
+    el.inpLutStrength.addEventListener("input", () => {
+      const pct = Math.max(0, Math.min(100, Number(el.inpLutStrength.value) || 0));
+      state.adjustments.lut_strength = pct / 100;
+      el.lutStrengthValue.textContent = `${Math.round(pct)}%`;
+      scheduleAllPreviews(90, true);
+      scheduleSaveSettings(250);
+      notifyUserActivity();
+    });
+  }
+
   el.btnResetColor.addEventListener("click", () => {
     state.adjustments.apply_scanner_icc = true;
     state.adjustments.auto_levels = true;
@@ -2591,6 +2708,10 @@
     state.adjustments.gamma = 1.22;
     state.adjustments.curve_points = [[0, 0], [1, 1]];
     state.adjustments.saturation = 0;
+    state.adjustments.lut_path = null;
+    state.adjustments.lut_strength = 1.0;
+    state.lutInfo = null;
+    state.lutMissing = false;
     el.inpCurvePreset.value = "epson_photo";
     syncColorControls();
     scheduleAllPreviews(0, true);
