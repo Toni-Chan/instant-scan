@@ -310,6 +310,7 @@ fn export_png_tiff_jpeg_and_no_overwrite() {
 #[cfg(all(target_os = "macos", feature = "epson-interpreter"))]
 #[test]
 fn macos_interpreter_a1_bundle_loads_and_resolves_symbols() {
+    use std::path::PathBuf;
     use instant_scan_core::scanner::epson_interpreter::InterpreterBundle;
     let path = PathBuf::from(
         "/Library/Image Capture/Support/EPSON/Epson Scan 2/Models/ES00A1/Interpreter A1.bundle",

@@ -1770,6 +1770,7 @@ pub struct InterpreterChannel {
     bundle: InterpreterBundle,
     _transport: Box<NusbBulkTransport>,
     _guard: InterpreterGuard,
+    scratch: Vec<u8>,
     closed: bool,
 }
 
@@ -1792,6 +1793,7 @@ impl InterpreterChannel {
             bundle,
             _transport: transport,
             _guard: guard,
+            scratch: Vec::new(),
             closed: false,
         })
     }
@@ -1826,7 +1828,13 @@ impl EsciChannel for InterpreterChannel {
         if self.closed {
             return Err(ScanError::Interpreter("interpreter already closed".into()));
         }
-        let ok = unsafe { (self.bundle.int_read)(buf.as_mut_ptr(), buf.len() as u32) };
+        // Guard against Epson Interpreter bundles (e.g. Interpreter DD / 282) writing a
+        // trailing NUL byte at `buf[len]` or a full 64 KiB block on a shorter final block.
+        let needed = buf.len().max(65_536) + 64;
+        if self.scratch.len() < needed {
+            self.scratch.resize(needed, 0);
+        }
+        let ok = unsafe { (self.bundle.int_read)(self.scratch.as_mut_ptr(), buf.len() as u32) };
         if ok == 0 {
             let usb_err = unsafe { (self.bundle.int_get_usb_error)() };
             let int_err = unsafe { (self.bundle.int_get_interpreter_error)() };
@@ -1835,6 +1843,7 @@ impl EsciChannel for InterpreterChannel {
                 buf.len()
             )));
         }
+        buf.copy_from_slice(&self.scratch[..buf.len()]);
         Ok(())
     }
 }
