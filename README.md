@@ -1,5 +1,7 @@
 # Instant Scan
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 Direct flatbed scanner workflow for **Polaroid** and **Instax** instant prints — built with a Rust core library, headless CLI tools, and a Tauri 2 desktop UI.
 
 Prints are detected by their physical millimeter dimensions (white or colored borders on either a dark backing card or a white flatbed lid), oriented upright automatically using the thick bottom chin, adjusted interactively on the prescan bed, batch fine-scanned in merged Y-strips, rectified with Catmull-Rom bicubic interpolation, optionally tuned with global **Contrast** and **Saturation**, and saved in **8-bit / 16-bit TIFF** (with DPI + ICC tags), **PNG**, or **JPEG** keeping the full instant frame.
@@ -122,3 +124,9 @@ INSTANT_SCAN_USB_TRACE=1 cargo run --bin v600-probe -- --identify --prescan /tmp
 cd desktop/src-tauri
 cargo run
 ```
+
+---
+
+## License
+
+Licensed under the [MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE) (`LicenseRef-MITNC-1.0`, source-available) — MIT-style permissions for all non-excluded parties; excludes Anthropic, PBC and its Affiliates, with text-and-data-mining rights reserved.

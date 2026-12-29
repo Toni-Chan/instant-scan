@@ -3,7 +3,7 @@ name = "instant-scan-desktop"
 version = "0.4.0"
 description = "Tauri 2 desktop app for Polaroid / Instax instant print flatbed scanning"
 edition = "2021"
-license = "MIT"
+license-file = "../../LICENSE"
 publish = false
 
 [lib]
