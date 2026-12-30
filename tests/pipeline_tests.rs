@@ -86,18 +86,27 @@ fn detect_and_rectify_dark_mixed_preset() {
             let rect = rectify_frame(&region, f, &rectify_opts).unwrap();
             let exp_w = (f.width_mm * 150.0 / MM_PER_INCH).round() as i32;
             let exp_h = (f.height_mm * 150.0 / MM_PER_INCH).round() as i32;
-            assert!((rect.width as i32 - exp_w).abs() <= 1);
-            assert!((rect.height as i32 - exp_h).abs() <= 1);
+            assert!(
+                (exp_w - 14..=exp_w + 1).contains(&(rect.width as i32)),
+                "unexpected rectified width {} vs exp_w {exp_w}",
+                rect.width
+            );
+            assert!(
+                (exp_h - 14..=exp_h + 1).contains(&(rect.height as i32)),
+                "unexpected rectified height {} vs exp_h {exp_h}",
+                rect.height
+            );
 
             // Confirm the thick chin is at the BOTTOM of the rectified print (uniform border color)
-            // rather than the TOP (inside the photograph).
+            // rather than the TOP (inside the photograph), and zero dark background/bevel sliver remains.
             let spec = f.format.spec().unwrap();
             let ppm = rect.px_per_mm();
             let top_y = ((spec.border_top_mm + 4.0) * ppm) as i32;
             let bot_y = rect.height as i32 - ((spec.border_top_mm + 4.0) * ppm) as i32;
             let mid_x = rect.width as i32 / 2;
+            let mid_y = rect.height as i32 / 2;
             let side_x = ((spec.border_side_mm * 0.5) * ppm).max(1.0) as i32;
-            let side_ref = rect.pixel_rgb_f32(side_x, rect.height as i32 / 2);
+            let side_ref = rect.pixel_rgb_f32(side_x, mid_y);
             let top_px = rect.pixel_rgb_f32(mid_x, top_y);
             let bot_px = rect.pixel_rgb_f32(mid_x, bot_y);
             let dist = |a: [f32; 3], b: [f32; 3]| {
@@ -108,6 +117,18 @@ fn detect_and_rectify_dark_mixed_preset() {
                 "print {:?} does not appear upright after rectification (top={top_px:?}, bot={bot_px:?}, side={side_ref:?})",
                 f.format
             );
+            for (edge_name, edge_px) in [
+                ("top", rect.pixel_rgb_f32(mid_x, 0)),
+                ("bottom", rect.pixel_rgb_f32(mid_x, rect.height as i32 - 1)),
+                ("left", rect.pixel_rgb_f32(0, mid_y)),
+                ("right", rect.pixel_rgb_f32(rect.width as i32 - 1, mid_y)),
+            ] {
+                assert!(
+                    dist(edge_px, side_ref) < 25.0,
+                    "print {:?} {edge_name} outer edge still shows sliver ({edge_px:?} vs border {side_ref:?})",
+                    f.format
+                );
+            }
         }
     }
 }

@@ -448,6 +448,7 @@ pub fn detect_frames(prescan: &ScanImage, opts: &DetectOptions) -> DetectionResu
             if !crate::rectify::align_frame_to_inner_window(prescan, frame, 4.5, 4.0) {
                 crate::rectify::align_frame_to_outer_edges(prescan, frame, 3.5, 4.5);
             }
+            crate::rectify::fit_outer_card_bounds(prescan, frame, 3.0);
         }
     }
 
@@ -519,6 +520,7 @@ pub fn refit_frame_for_format(
         if !crate::rectify::align_frame_to_inner_window(prescan, &mut winner, 4.5, 4.5) {
             crate::rectify::align_frame_to_outer_edges(prescan, &mut winner, 3.5, 4.5);
         }
+        crate::rectify::fit_outer_card_bounds(prescan, &mut winner, 3.0);
         *frame = winner;
     } else {
         frame.width_mm = spec.outer_w_mm;
@@ -526,6 +528,7 @@ pub fn refit_frame_for_format(
         if !crate::rectify::align_frame_to_inner_window(prescan, frame, 4.5, 4.5) {
             crate::rectify::align_frame_to_outer_edges(prescan, frame, 3.5, 4.5);
         }
+        crate::rectify::fit_outer_card_bounds(prescan, frame, 3.0);
     }
 }
 
@@ -1688,8 +1691,18 @@ mod tests {
 
         refit_frame_for_format(&img, &mut frame, InstantFormat::InstaxWide);
         assert_eq!(frame.format, InstantFormat::InstaxWide);
-        assert_eq!(frame.width_mm, spec.outer_w_mm);
-        assert_eq!(frame.height_mm, spec.outer_h_mm);
+        assert!(
+            (frame.width_mm - spec.outer_w_mm).abs() <= 1.2 && frame.width_mm <= spec.outer_w_mm + 0.1,
+            "unexpected refitted width: {:.2} mm (nominal {:.2} mm)",
+            frame.width_mm,
+            spec.outer_w_mm
+        );
+        assert!(
+            (frame.height_mm - spec.outer_h_mm).abs() <= 1.2 && frame.height_mm <= spec.outer_h_mm + 0.1,
+            "unexpected refitted height: {:.2} mm (nominal {:.2} mm)",
+            frame.height_mm,
+            spec.outer_h_mm
+        );
         let aerr = normalize_angle_deg(frame.rotation_deg - true_angle).abs();
         assert!(aerr < 1.0, "expected angle near {true_angle}°, got {:.2}°", frame.rotation_deg);
     }

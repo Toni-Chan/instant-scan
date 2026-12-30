@@ -33,9 +33,10 @@ pub use planner::{
     PlannedScanStrip, ScanPassMode,
 };
 pub use rectify::{
-    align_frame_to_inner_window, align_frame_to_outer_edges, preview_frame_upright,
-    preview_frame_upright_adjusted, preview_frame_upright_with_reframe, process_rectified_frame,
-    rectify_frame, rectify_frame_cancellable, ProcessedFrameOutput, RectifyOptions, ReframeOptions,
+    align_frame_to_inner_window, align_frame_to_outer_edges, fit_outer_card_bounds,
+    preview_frame_upright, preview_frame_upright_adjusted, preview_frame_upright_with_reframe,
+    process_rectified_frame, rectify_frame, rectify_frame_cancellable, ProcessedFrameOutput,
+    RectifyOptions, ReframeOptions,
 };
 pub use scanner::{
     discover_scanners, discover_scanners_with_escl_urls, open_scanner, rotate_rect_180_mm,
